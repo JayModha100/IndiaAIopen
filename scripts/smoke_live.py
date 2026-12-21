@@ -1,9 +1,10 @@
 """End-to-end live deployment smoke test against an active server and TMS sandbox."""
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-import json
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import os
 import sys
 import time
@@ -23,12 +24,6 @@ class CheckResult:
     detail: str
 
 
-def _redact_key(api_key: str) -> str:
-    if len(api_key) <= 10:
-        return "****"
-    return f"{api_key[:6]}...{api_key[-4:]}"
-
-
 def _next_valid_non_sunday_date(now_ist: datetime | None = None) -> str:
     """Return a valid future IST date (today+1..today+3, skipping Sunday)."""
     today = (now_ist or datetime.now(IST)).date()
@@ -39,6 +34,46 @@ def _next_valid_non_sunday_date(now_ist: datetime | None = None) -> str:
     return today.isoformat()
 
 
+def _parse_retry_after_seconds(header_value: str | None) -> float:
+    """Parse Retry-After header (seconds or HTTP-date) without truncation."""
+    if not header_value:
+        return 1.0
+    raw = header_value.strip()
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        try:
+            target_dt = parsedate_to_datetime(raw)
+            if target_dt.tzinfo is None:
+                target_dt = target_dt.replace(tzinfo=timezone.utc)
+            return max(0.0, (target_dt - datetime.now(timezone.utc)).total_seconds())
+        except (TypeError, ValueError):
+            return 1.0
+
+
+def _is_positive_confirmation(reply_text: str) -> bool:
+    """Require affirmative confirmation wording and reject failure/delay messages."""
+    lowered = reply_text.strip().lower()
+    if not lowered:
+        return False
+    rejection_markers = (
+        "not confirmed",
+        "temporary system delay",
+        "not confirmed yet",
+        "could not",
+        "failed",
+    )
+    if any(marker in lowered for marker in rejection_markers):
+        return False
+    positive_markers = (
+        "confirmed!",
+        "पुष्टि हो गई",
+        "confirm ho gaya",
+        "உறுதிப்படுத்தப்பட்டது",
+    )
+    return any(marker in lowered for marker in positive_markers)
+
+
 def _tms_request_with_retry(
     client: httpx.Client,
     method: str,
@@ -46,18 +81,23 @@ def _tms_request_with_retry(
     *,
     headers: dict[str, str] | None = None,
     json_body: dict[str, Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> httpx.Response:
+    """Execute TMS HTTP request honoring full Retry-After delays on 429 and backing off on 5xx."""
+    last_resp: httpx.Response | None = None
     for attempt in range(5):
         resp = client.request(method, path, headers=headers, json=json_body)
+        last_resp = resp
         if resp.status_code == 429:
-            wait_s = float(resp.headers.get("Retry-After", "2") or "2")
-            time.sleep(min(max(wait_s, 0.5), 10.0))
+            wait_s = _parse_retry_after_seconds(resp.headers.get("Retry-After"))
+            sleep_fn(wait_s)
             continue
         if resp.status_code >= 500 and attempt < 4:
-            time.sleep(1.0 * (attempt + 1))
+            sleep_fn(float(attempt + 1))
             continue
         return resp
-    return resp
+    assert last_resp is not None
+    return last_resp
 
 
 def _create_sandbox_ndr(
@@ -66,6 +106,8 @@ def _create_sandbox_ndr(
     reason_code: str,
     language: str,
     customer_name: str,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> str:
     resp = _tms_request_with_retry(
         tms_client,
@@ -77,12 +119,13 @@ def _create_sandbox_ndr(
             "language": language,
             "customer_name": customer_name,
         },
+        sleep_fn=sleep_fn,
     )
     resp.raise_for_status()
     data = resp.json()
     awb = str(data.get("awb") or (data.get("data") or {}).get("awb") or "").strip()
     if not awb:
-        raise RuntimeError(f"Sandbox NDR creation did not return awb (status={resp.status_code})")
+        raise RuntimeError("Missing AWB in sandbox NDR response")
     return awb
 
 
@@ -125,6 +168,19 @@ def _count_timeline_events(shipment_data: dict[str, Any], keyword: str) -> int:
     )
 
 
+def _fetch_ops_detail(
+    app_client: httpx.Client,
+    conversation_id: str,
+    ops_auth: tuple[str, str] | None,
+) -> dict[str, Any] | None:
+    if ops_auth is None:
+        return None
+    resp = app_client.get(f"/api/ops/conversations/{conversation_id}", auth=ops_auth)
+    if resp.status_code != 200:
+        return None
+    return resp.json()
+
+
 def run_smoke_suite(
     base_url: str,
     *,
@@ -132,18 +188,23 @@ def run_smoke_suite(
     ops_user: str | None = None,
     ops_pass: str | None = None,
     timeout: float = 30.0,
+    app_client: httpx.Client | None = None,
+    tms_client: httpx.Client | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[CheckResult]:
     results: list[CheckResult] = []
     clean_base = base_url.rstrip("/")
     clean_tms = tms_base_url.rstrip("/")
 
-    with (
-        httpx.Client(base_url=clean_base, timeout=timeout) as app_client,
-        httpx.Client(base_url=clean_tms, timeout=timeout) as tms_client,
-    ):
+    owned_app = app_client is None
+    owned_tms = tms_client is None
+    app_http = app_client or httpx.Client(base_url=clean_base, timeout=timeout)
+    tms_http = tms_client or httpx.Client(base_url=clean_tms, timeout=timeout)
+
+    try:
         # 1. Health & UI checks
         t0 = time.perf_counter()
-        r_health = app_client.get("/health")
+        r_health = app_http.get("/health")
         health_ms = (time.perf_counter() - t0) * 1000.0
         health_json = r_health.json() if r_health.status_code == 200 else {}
         results.append(
@@ -156,7 +217,7 @@ def run_smoke_suite(
         )
 
         t0 = time.perf_counter()
-        r_chat = app_client.get("/chat")
+        r_chat = app_http.get("/chat")
         results.append(
             CheckResult(
                 "GET /chat",
@@ -167,7 +228,7 @@ def run_smoke_suite(
         )
 
         t0 = time.perf_counter()
-        r_root_unauth = app_client.get("/")
+        r_root_unauth = app_http.get("/")
         results.append(
             CheckResult(
                 "GET / (unauth blocked)",
@@ -180,7 +241,7 @@ def run_smoke_suite(
         ops_auth = (ops_user, ops_pass) if ops_user and ops_pass else None
         if ops_auth is not None:
             t0 = time.perf_counter()
-            r_root_auth = app_client.get("/", auth=ops_auth)
+            r_root_auth = app_http.get("/", auth=ops_auth)
             results.append(
                 CheckResult(
                     "GET / (Ops Basic auth)",
@@ -195,97 +256,141 @@ def run_smoke_suite(
                     "GET / (Ops Basic auth)",
                     False,
                     None,
-                    "Skipped/Missing --ops-user and --ops-pass (needed for Scenario 3 llm_used timeline verification)",
+                    "Missing OPS_USERNAME/OPS_PASSWORD env vars",
                 )
             )
 
-        # 2. Ephemeral TMS tenant creation
+        # 2. Ephemeral TMS tenant creation (never print key prefix/suffix)
         t_resp = _tms_request_with_retry(
-            tms_client,
+            tms_http,
             "POST",
             "/v1/sandbox/tenants",
             json_body={"name": f"smoke-live-{int(time.time())}"},
+            sleep_fn=sleep_fn,
         )
         t_resp.raise_for_status()
         tms_api_key = str(t_resp.json()["api_key"])
-        print(f"Ephemeral TMS tenant key: {_redact_key(tms_api_key)}")
+        print("Ephemeral TMS sandbox tenant provisioned.")
         tms_headers = {"Authorization": f"Bearer {tms_api_key}"}
 
         # Scenario 1: English reattempt with computed non-Sunday date + repeat "yes" idempotency
         try:
             awb1 = _create_sandbox_ndr(
-                tms_client, tms_headers, "CUSTOMER_NOT_REACHABLE", "en", "Smoke User One"
+                tms_http,
+                tms_headers,
+                "CUSTOMER_NOT_REACHABLE",
+                "en",
+                "Smoke User One",
+                sleep_fn=sleep_fn,
             )
             valid_date = _next_valid_non_sunday_date()
-            conv1, msgs0, ms0 = _timed_eval_start(app_client, awb1, tms_api_key)
+            conv1, msgs0, ms0 = _timed_eval_start(app_http, awb1, tms_api_key)
             print(f"  Scenario 1 opener ({ms0:.1f} ms)")
             msgs1, ms1 = _timed_eval_turn(
-                app_client, conv1, f"Please schedule re-attempt on {valid_date} afternoon"
+                app_http, conv1, f"Please schedule re-attempt on {valid_date} afternoon"
             )
             print(f"  Scenario 1 turn 1 ({ms1:.1f} ms)")
-            msgs2, ms2 = _timed_eval_turn(app_client, conv1, "yes")
+            msgs2, ms2 = _timed_eval_turn(app_http, conv1, "yes")
             print(f"  Scenario 1 turn 2 ({ms2:.1f} ms)")
-            msgs3, ms3 = _timed_eval_turn(app_client, conv1, "yes")
+            msgs3, ms3 = _timed_eval_turn(app_http, conv1, "yes")
             print(f"  Scenario 1 turn 3 duplicate yes ({ms3:.1f} ms)")
 
             s1_tms = _tms_request_with_retry(
-                tms_client, "GET", f"/v1/shipments/{awb1}", headers=tms_headers
+                tms_http,
+                "GET",
+                f"/v1/shipments/{awb1}",
+                headers=tms_headers,
+                sleep_fn=sleep_fn,
             )
             s1_data = s1_tms.json()
             reattempt_events = _count_timeline_events(s1_data, "reattempt")
-            next_attempt = s1_data.get("next_attempt") or {}
+            raw_next = s1_data.get("next_attempt")
+            safe_date = raw_next.get("date") if isinstance(raw_next, dict) else None
+            safe_slot = raw_next.get("slot") if isinstance(raw_next, dict) else None
+
+            ops_detail1 = _fetch_ops_detail(app_http, conv1, ops_auth)
+            conv_state1 = (ops_detail1 or {}).get("conversation", {}).get("state")
+            ship_status1 = (ops_detail1 or {}).get("shipment", {}).get("status")
+            ops_resolved1 = (
+                ops_detail1 is not None
+                and conv_state1 == "resolved"
+                and ship_status1 == "rescued"
+            )
+
+            positive_reply2 = bool(msgs2) and _is_positive_confirmation(str(msgs2[0].get("text") or ""))
             ok1 = (
                 bool(msgs0)
                 and bool(msgs1)
-                and bool(msgs2)
-                and "confirmed" in msgs2[0]["text"].lower()
+                and positive_reply2
                 and bool(msgs3)
+                and ops_resolved1
                 and reattempt_events == 1
-                and next_attempt.get("date") == valid_date
-                and next_attempt.get("slot") == "afternoon"
+                and safe_date == valid_date
+                and safe_slot == "afternoon"
             )
             results.append(
                 CheckResult(
                     "Scenario 1 (EN reattempt + repeat yes)",
                     ok1,
                     ms0 + ms1 + ms2 + ms3,
-                    f"awb={awb1} date={valid_date} reattempt_events={reattempt_events} next_attempt={json.dumps(next_attempt)}",
+                    (
+                        f"awb={awb1} conv_state={conv_state1} reattempt_events={reattempt_events} "
+                        f"next_attempt_date={safe_date} next_attempt_slot={safe_slot}"
+                    ),
                 )
             )
         except Exception as exc:
             results.append(
-                CheckResult("Scenario 1 (EN reattempt + repeat yes)", False, None, f"Error: {exc}")
+                CheckResult(
+                    "Scenario 1 (EN reattempt + repeat yes)",
+                    False,
+                    None,
+                    f"Error: {type(exc).__name__}",
+                )
             )
 
         # Scenario 2: Hinglish address_update with invalid 5-digit pincode then serviceable 400013
         try:
             awb2 = _create_sandbox_ndr(
-                tms_client, tms_headers, "ADDRESS_ISSUE", "hinglish", "Smoke User Two"
+                tms_http,
+                tms_headers,
+                "ADDRESS_ISSUE",
+                "hinglish",
+                "Smoke User Two",
+                sleep_fn=sleep_fn,
             )
-            conv2, _, ms0 = _timed_eval_start(app_client, awb2, tms_api_key)
+            conv2, _, ms0 = _timed_eval_start(app_http, awb2, tms_api_key)
             print(f"  Scenario 2 opener ({ms0:.1f} ms)")
             msgs1, ms1 = _timed_eval_turn(
-                app_client,
+                app_http,
                 conv2,
                 "Address galat hai. Flat 302, Shanti Apartments, Sector 21, Reliance Fresh ke paas, pincode 41102",
             )
             print(f"  Scenario 2 turn 1 invalid pincode ({ms1:.1f} ms)")
-            msgs2, ms2 = _timed_eval_turn(app_client, conv2, "Sorry, 400013 hai")
+            msgs2, ms2 = _timed_eval_turn(app_http, conv2, "Sorry, 400013 hai")
             print(f"  Scenario 2 turn 2 valid pincode ({ms2:.1f} ms)")
-            msgs3, ms3 = _timed_eval_turn(app_client, conv2, "haan")
+            msgs3, ms3 = _timed_eval_turn(app_http, conv2, "haan")
             print(f"  Scenario 2 turn 3 confirm ({ms3:.1f} ms)")
 
             s2_tms = _tms_request_with_retry(
-                tms_client, "GET", f"/v1/shipments/{awb2}", headers=tms_headers
+                tms_http,
+                "GET",
+                f"/v1/shipments/{awb2}",
+                headers=tms_headers,
+                sleep_fn=sleep_fn,
             )
             s2_data = s2_tms.json()
             addr_events = _count_timeline_events(s2_data, "address")
             updated_pin = (s2_data.get("address") or {}).get("pincode")
+            ops_detail2 = _fetch_ops_detail(app_http, conv2, ops_auth)
+            conv_state2 = (ops_detail2 or {}).get("conversation", {}).get("state")
+            positive_reply3 = bool(msgs3) and _is_positive_confirmation(str(msgs3[0].get("text") or ""))
             ok2 = (
                 bool(msgs1)
                 and "6-digit" in msgs1[0]["text"]
                 and bool(msgs2)
-                and bool(msgs3)
+                and positive_reply3
+                and conv_state2 == "resolved"
                 and addr_events >= 1
                 and updated_pin == "400013"
             )
@@ -294,47 +399,52 @@ def run_smoke_suite(
                     "Scenario 2 (Hinglish address_update)",
                     ok2,
                     ms0 + ms1 + ms2 + ms3,
-                    f"awb={awb2} addr_events={addr_events} pincode={updated_pin}",
+                    f"awb={awb2} conv_state={conv_state2} addr_events={addr_events} pincode={updated_pin}",
                 )
             )
         except Exception as exc:
             results.append(
-                CheckResult("Scenario 2 (Hinglish address_update)", False, None, f"Error: {exc}")
+                CheckResult(
+                    "Scenario 2 (Hinglish address_update)",
+                    False,
+                    None,
+                    f"Error: {type(exc).__name__}",
+                )
             )
 
         # Scenario 3: Free-text Hindi message proving Gemini was actually called (llm_used timeline marker)
         try:
             awb3 = _create_sandbox_ndr(
-                tms_client, tms_headers, "CUSTOMER_NOT_REACHABLE", "hi", "Smoke User Three"
+                tms_http,
+                tms_headers,
+                "CUSTOMER_NOT_REACHABLE",
+                "hi",
+                "Smoke User Three",
+                sleep_fn=sleep_fn,
             )
-            conv3, _, ms0 = _timed_eval_start(app_client, awb3, tms_api_key)
+            conv3, _, ms0 = _timed_eval_start(app_http, awb3, tms_api_key)
             print(f"  Scenario 3 opener ({ms0:.1f} ms)")
             msgs1, ms1 = _timed_eval_turn(
-                app_client, conv3, "भाई मेरा पार्सल कब तक मिल सकता है?"
+                app_http, conv3, "भाई मेरा पार्सल कब तक मिल सकता है?"
             )
             print(f"  Scenario 3 turn 1 free-text Hindi ({ms1:.1f} ms)")
 
             llm_marker_found = False
             timeline_detail = "ops auth missing"
-            if ops_auth is not None:
-                detail_resp = app_client.get(
-                    f"/api/ops/conversations/{conv3}", auth=ops_auth
+            detail3 = _fetch_ops_detail(app_http, conv3, ops_auth)
+            if detail3 is not None:
+                tl = detail3.get("timeline") or []
+                llm_events = [
+                    ev
+                    for ev in tl
+                    if ev.get("event_type") == "llm_used"
+                    and isinstance(ev.get("metadata"), dict)
+                    and ev["metadata"].get("llm_used") is True
+                ]
+                llm_marker_found = len(llm_events) >= 1
+                timeline_detail = (
+                    f"llm_used_events={len(llm_events)} reply_len={len(msgs1[0]['text']) if msgs1 else 0}"
                 )
-                if detail_resp.status_code == 200:
-                    tl = detail_resp.json().get("timeline") or []
-                    llm_events = [
-                        ev
-                        for ev in tl
-                        if ev.get("event_type") == "llm_used"
-                        and isinstance(ev.get("metadata"), dict)
-                        and ev["metadata"].get("llm_used") is True
-                    ]
-                    llm_marker_found = len(llm_events) >= 1
-                    timeline_detail = (
-                        f"llm_used_events={len(llm_events)} reply_len={len(msgs1[0]['text']) if msgs1 else 0}"
-                    )
-                else:
-                    timeline_detail = f"ops detail HTTP {detail_resp.status_code}"
 
             ok3 = bool(msgs1) and llm_marker_found
             results.append(
@@ -347,27 +457,45 @@ def run_smoke_suite(
             )
         except Exception as exc:
             results.append(
-                CheckResult("Scenario 3 (Hindi free-text Gemini llm_used)", False, None, f"Error: {exc}")
+                CheckResult(
+                    "Scenario 3 (Hindi free-text Gemini llm_used)",
+                    False,
+                    None,
+                    f"Error: {type(exc).__name__}",
+                )
             )
 
         # Scenario 4: STOP opt-out (zero replies + TMS opt-out + suppressed follow-up)
         try:
             awb4 = _create_sandbox_ndr(
-                tms_client, tms_headers, "CUSTOMER_NOT_REACHABLE", "en", "Smoke User Four"
+                tms_http,
+                tms_headers,
+                "CUSTOMER_NOT_REACHABLE",
+                "en",
+                "Smoke User Four",
+                sleep_fn=sleep_fn,
             )
-            conv4, _, ms0 = _timed_eval_start(app_client, awb4, tms_api_key)
+            conv4, _, ms0 = _timed_eval_start(app_http, awb4, tms_api_key)
             print(f"  Scenario 4 opener ({ms0:.1f} ms)")
-            msgs1, ms1 = _timed_eval_turn(app_client, conv4, "STOP")
+            msgs1, ms1 = _timed_eval_turn(app_http, conv4, "STOP")
             print(f"  Scenario 4 turn 1 STOP ({ms1:.1f} ms)")
-            msgs2, ms2 = _timed_eval_turn(app_client, conv4, "hello?")
+            msgs2, ms2 = _timed_eval_turn(app_http, conv4, "hello?")
             print(f"  Scenario 4 turn 2 follow-up ({ms2:.1f} ms)")
 
             s4_tms = _tms_request_with_retry(
-                tms_client, "GET", f"/v1/shipments/{awb4}", headers=tms_headers
+                tms_http,
+                "GET",
+                f"/v1/shipments/{awb4}",
+                headers=tms_headers,
+                sleep_fn=sleep_fn,
             )
             s4_data = s4_tms.json()
             opt_events = _count_timeline_events(s4_data, "opt")
-            tms_opted_out = bool(s4_data.get("opted_out")) or s4_data.get("status") == "opted_out" or opt_events >= 1
+            tms_opted_out = (
+                bool(s4_data.get("opted_out"))
+                or s4_data.get("status") == "opted_out"
+                or opt_events >= 1
+            )
             ok4 = msgs1 == [] and msgs2 == [] and tms_opted_out
             results.append(
                 CheckResult(
@@ -379,10 +507,33 @@ def run_smoke_suite(
             )
         except Exception as exc:
             results.append(
-                CheckResult("Scenario 4 (STOP opt-out)", False, None, f"Error: {exc}")
+                CheckResult(
+                    "Scenario 4 (STOP opt-out)",
+                    False,
+                    None,
+                    f"Error: {type(exc).__name__}",
+                )
             )
+    finally:
+        if owned_app:
+            app_http.close()
+        if owned_tms:
+            tms_http.close()
 
     return results
+
+
+def format_smoke_report(results: list[CheckResult]) -> str:
+    lines = [
+        "\n=== Live Smoke Test Summary ===",
+        f"{'Check':46} | {'Status':6} | {'Time(ms)':9} | Detail",
+        "-" * 105,
+    ]
+    for item in results:
+        status = "PASS" if item.passed else "FAIL"
+        ms_str = f"{item.latency_ms:.1f}" if item.latency_ms is not None else "n/a"
+        lines.append(f"{item.name:46} | {status:6} | {ms_str:>9} | {item.detail}")
+    return "\n".join(lines)
 
 
 def main() -> int:
@@ -394,30 +545,21 @@ def main() -> int:
         help="TMS sandbox base URL.",
     )
     parser.add_argument("--ops-user", default=os.getenv("OPS_USERNAME", ""))
-    parser.add_argument("--ops-pass", default=os.getenv("OPS_PASSWORD", ""))
     parser.add_argument("--timeout", type=float, default=30.0)
     args = parser.parse_args()
+
+    ops_pass = os.getenv("OPS_PASSWORD", "") or None
+    ops_user = args.ops_user or None
 
     results = run_smoke_suite(
         args.base_url,
         tms_base_url=args.tms_base_url,
-        ops_user=args.ops_user or None,
-        ops_pass=args.ops_pass or None,
+        ops_user=ops_user,
+        ops_pass=ops_pass,
         timeout=args.timeout,
     )
-
-    print("\n=== Live Smoke Test Summary ===")
-    print(f"{'Check':46} | {'Status':6} | {'Time(ms)':9} | Detail")
-    print("-" * 105)
-    all_passed = True
-    for item in results:
-        status = "PASS" if item.passed else "FAIL"
-        if not item.passed:
-            all_passed = False
-        ms_str = f"{item.latency_ms:.1f}" if item.latency_ms is not None else "n/a"
-        print(f"{item.name:46} | {status:6} | {ms_str:>9} | {item.detail}")
-
-    return 0 if all_passed else 1
+    print(format_smoke_report(results))
+    return 0 if all(item.passed for item in results) else 1
 
 
 if __name__ == "__main__":

@@ -131,11 +131,12 @@ Protected by HTTP Basic Auth (`OPS_USERNAME` + `OPS_PASSWORD`, provided in the s
 
 ## Live Verification (`scripts/smoke_live.py`)
 
+Set `OPS_USERNAME` and `OPS_PASSWORD` in your shell environment (never pass the password as a CLI flag to avoid shell-history exposure), then run:
+
 ```bash
-python -m scripts.smoke_live \
-  --base-url https://<your-render-service>.onrender.com \
-  --ops-user ops \
-  --ops-pass "<ops-password-from-submission-notes>"
+export OPS_USERNAME=ops
+export OPS_PASSWORD="<ops-password-from-submission-notes>"
+python -m scripts.smoke_live --base-url https://<your-render-service>.onrender.com
 ```
 
 Exercises `/health`, `/chat`, `/` auth gate, English reattempt + duplicate `"yes"` idempotency, Hinglish invalid-then-valid address update, free-text Hindi Gemini classification (`llm_used` timeline marker verification), and `STOP` opt-out suppression.
@@ -148,4 +149,4 @@ Exercises `/health`, `/chat`, `/` auth gate, English reattempt + duplicate `"yes
 - **No production courier outcome proof:** Delivery completion rates (`31% → <24%` RTO target) can only be verified against live courier attempts, not the TMS sandbox.
 - **Render free tier & Neon cold starts:** Free-tier web services sleep after inactivity, so initial webhook or eval requests after idle periods incur cold-start latency.
 - **Single configured default tenant for poller/webhooks/chat:** Scheduled polling, webhooks, and public demo creation use the single `TMS_API_KEY` env var (whereas `/api/eval/*` accepts per-request `tms_api_key`).
-- **Automated browser & live deployment pending Step 6B:** All 88 unit/API tests run offline with mocked TMS/Gemini transports; live Render + Neon end-to-end verification is scheduled for Step 6B.
+- **Offline tests & deferred Docker/live verification:** Offline unit/API tests run with mocked TMS/Gemini transports; Docker image build/run on Render and live Render + Neon + Gemini smoke verification are scheduled for Step 6B.
