@@ -1,0 +1,21 @@
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+.venv/
+venv/
+
+# Databases
+*.db
+*.sqlite3
+
+# Test & OS caches
+.pytest_cache/
+.DS_Store
