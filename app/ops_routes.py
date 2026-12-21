@@ -20,11 +20,13 @@ from app.agent import (
 )
 import app.config as config_module
 from app.db import SessionLocal
+from app.ledger import compute_api_key_fingerprint
 from app.llm_client import GeminiLLMClient
 from app.models import Conversation, Message, Shipment
 from app.poller import poll_open_ndrs, sweep_no_reply_reminders
 from app.state_store import (
     CLOSED_CONVERSATION_STATES,
+    TERMINAL_CONVERSATION_STATES,
     CustomerOptedOutError,
     TenantMismatchError,
     add_message,
@@ -385,20 +387,40 @@ def toggle_human_takeover(
     request: Request,
     _ops_user: str = Depends(require_ops_auth),
 ) -> dict[str, Any]:
-    """Enable or release human takeover for a conversation."""
+    """Enable or release human takeover for a conversation (including escalated_ops)."""
     session_factory = _get_session_factory(request)
     with session_factory() as session:
         conv = session.get(Conversation, conversation_id)
         if conv is None:
             raise HTTPException(status_code=404, detail="Conversation not found.")
+        shipment = session.get(Shipment, conv.awb)
+        if shipment is None:
+            raise HTTPException(status_code=404, detail="Shipment not found.")
 
-        conv.human_takeover = payload.enabled
+        tenant_fp = conv.tenant_fingerprint or shipment.tenant_fingerprint
         if payload.enabled:
-            if not conv.opted_out and conv.state not in CLOSED_CONVERSATION_STATES:
-                conv.state = "human_takeover"
+            if (
+                conv.opted_out
+                or shipment.status == "opted_out"
+                or is_phone_opted_out(
+                    session, shipment.customer_phone, tenant_fingerprint=tenant_fp
+                )
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Customer has opted out; takeover is disabled.",
+                )
+            if conv.state in TERMINAL_CONVERSATION_STATES:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Cannot enable takeover on terminal conversation (state={conv.state}).",
+                )
+            conv.human_takeover = True
+            conv.state = "human_takeover"
             event_type = "human_takeover_enabled"
             summary = "Human takeover enabled by ops agent"
         else:
+            conv.human_takeover = False
             if conv.state == "human_takeover":
                 restored_state = "awaiting_info"
                 if conv.pending_action_json:
@@ -470,10 +492,10 @@ def post_ops_reply(
                 detail="Human takeover must be enabled before sending a manual ops reply.",
             )
 
-        if conv.state in CLOSED_CONVERSATION_STATES:
+        if conv.state in TERMINAL_CONVERSATION_STATES:
             raise HTTPException(
                 status_code=409,
-                detail=f"Cannot reply to a closed conversation (state={conv.state}).",
+                detail=f"Cannot reply to a terminal conversation (state={conv.state}).",
             )
 
         msg = add_message(session, conv.id, "human_ops", clean_text)
@@ -493,7 +515,8 @@ def post_ops_reminder(
     request: Request,
     _ops_user: str = Depends(require_ops_auth),
 ) -> dict[str, Any]:
-    """Manually trigger 1 polite reminder or escalate to ops on second trigger."""
+    """Manually trigger 1 polite reminder or escalate to ops on second trigger (web_chat only)."""
+    runtime_settings = get_runtime_settings(request)
     session_factory = _get_session_factory(request)
     with session_factory() as session:
         conv = session.get(Conversation, conversation_id)
@@ -503,7 +526,21 @@ def post_ops_reminder(
         if shipment is None:
             raise HTTPException(status_code=404, detail="Shipment not found.")
 
+        if conv.channel != "web_chat":
+            raise HTTPException(
+                status_code=409,
+                detail="Reminders are only allowed on web_chat conversations.",
+            )
+
         tenant_fp = conv.tenant_fingerprint or shipment.tenant_fingerprint
+        if runtime_settings.tms_api_key:
+            expected_fp = compute_api_key_fingerprint(runtime_settings.tms_api_key)
+            if tenant_fp != expected_fp:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Conversation belongs to a different tenant.",
+                )
+
         if (
             conv.opted_out
             or shipment.status == "opted_out"
@@ -570,6 +607,7 @@ async def trigger_ops_poll(
             session,
             reminder_after_minutes=runtime_settings.reminder_after_minutes,
             escalate_after_minutes=runtime_settings.escalate_after_minutes,
+            tenant_api_key=runtime_settings.tms_api_key,
         )
 
     return {
@@ -598,7 +636,18 @@ async def start_customer_chat(
         with session_factory() as session:
             shipment = session.get(Shipment, requested_awb)
             ndr_payload: dict[str, Any] | None = None
-            if shipment is None:
+            if shipment is not None:
+                if (
+                    runtime_settings.tms_api_key
+                    and shipment.tenant_fingerprint
+                    and shipment.tenant_fingerprint
+                    != compute_api_key_fingerprint(runtime_settings.tms_api_key)
+                ):
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Shipment AWB {requested_awb} belongs to a different tenant.",
+                    )
+            else:
                 if not runtime_settings.tms_api_key:
                     raise HTTPException(
                         status_code=400,
@@ -630,7 +679,8 @@ async def start_customer_chat(
                 session.query(Conversation)
                 .filter(
                     Conversation.awb == shipment.awb,
-                    Conversation.state.notin_(list(CLOSED_CONVERSATION_STATES)),
+                    Conversation.channel == "web_chat",
+                    Conversation.state.notin_(list(TERMINAL_CONVERSATION_STATES)),
                 )
                 .order_by(Conversation.started_at.desc())
                 .first()
@@ -736,12 +786,12 @@ async def start_customer_chat(
 
 @router.get("/api/chat/{conversation_id}")
 def get_customer_chat(conversation_id: str, request: Request) -> dict[str, Any]:
-    """Fetch existing conversation state and messages strictly by UUID."""
+    """Fetch existing web_chat conversation state and messages strictly by UUID."""
     conv_uuid = _parse_uuid_or_404(conversation_id)
     session_factory = _get_session_factory(request)
     with session_factory() as session:
         conv = session.get(Conversation, conv_uuid)
-        if conv is None:
+        if conv is None or conv.channel != "web_chat":
             raise HTTPException(status_code=404, detail="Conversation not found.")
         shipment = session.get(Shipment, conv.awb)
         if shipment is None:
@@ -766,7 +816,7 @@ async def post_customer_chat_message(
     payload: ChatMessageRequest,
     request: Request,
 ) -> dict[str, Any]:
-    """Process a customer message inside a UUID-addressed chat conversation."""
+    """Process a customer message inside a UUID-addressed web_chat conversation."""
     conv_uuid = _parse_uuid_or_404(conversation_id)
     session_factory = _get_session_factory(request)
     tms_client = _get_tms_client(request)
@@ -774,7 +824,7 @@ async def post_customer_chat_message(
 
     with session_factory() as session:
         conv = session.get(Conversation, conv_uuid)
-        if conv is None:
+        if conv is None or conv.channel != "web_chat":
             raise HTTPException(status_code=404, detail="Conversation not found.")
 
         try:

@@ -448,3 +448,166 @@ def test_xss_script_payload_and_static_textcontent_only(tmp_path, monkeypatch) -
             assert xss_payload not in chat_html
     finally:
         _cleanup_app_state()
+
+
+def test_channel_isolation_between_public_chat_and_eval_endpoints(
+    tmp_path, monkeypatch
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/ndr":
+            awb = request.url.params.get("awb", "")
+            return httpx.Response(200, json={"data": [_sample_ndr(awb)]})
+        return httpx.Response(404, json={})
+
+    try:
+        session_factory, _ = _configure_app(tmp_path, monkeypatch, handler)
+        auth = ("ops", "super-secret-ops-pass")
+
+        with session_factory() as session:
+            upsert_shipment_from_ndr(
+                session, _sample_ndr("CHISO001"), tenant_api_key="tenant-ops-key"
+            )
+            eval_conv = create_conversation(
+                session,
+                "CHISO001",
+                channel="eval",
+                language="en",
+                eval_tms_api_key="tenant-ops-key",
+            )
+            add_message(session, eval_conv.id, "agent", "Eval opener")
+
+            upsert_shipment_from_ndr(
+                session, _sample_ndr("CHISO002"), tenant_api_key="tenant-ops-key"
+            )
+            web_conv = create_conversation(
+                session, "CHISO002", channel="web_chat", language="en"
+            )
+            add_message(session, web_conv.id, "agent", "Web opener")
+
+        with TestClient(app) as client:
+            # Public chat MUST reject eval conversation UUID with 404
+            assert client.get(f"/api/chat/{eval_conv.id}").status_code == 404
+            assert (
+                client.post(
+                    f"/api/chat/{eval_conv.id}/messages", json={"text": "hello"}
+                ).status_code
+                == 404
+            )
+
+            # Eval endpoint MUST reject web_chat conversation UUID with 404
+            assert (
+                client.post(
+                    f"/api/eval/conversations/{web_conv.id}/messages",
+                    json={"text": "hello"},
+                ).status_code
+                == 404
+            )
+
+            # Ops starting web_chat by AWB that already has an eval conv MUST create a separate web_chat conv
+            started = client.post(
+                "/api/chat/start", json={"awb": "CHISO001"}, auth=auth
+            )
+            assert started.status_code == 200
+            new_web_id = started.json()["conversation_id"]
+            assert new_web_id != eval_conv.id
+            assert client.get(f"/api/chat/{new_web_id}").status_code == 200
+
+            # Manual reminder on eval conversation is rejected (409)
+            rem_eval = client.post(
+                f"/api/ops/conversations/{eval_conv.id}/reminder", auth=auth
+            )
+            assert rem_eval.status_code == 409
+    finally:
+        _cleanup_app_state()
+
+
+def test_ops_takeover_and_reply_allowed_on_escalated_ops_but_blocked_on_terminal_and_optout(
+    tmp_path, monkeypatch
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={})
+
+    try:
+        session_factory, _ = _configure_app(tmp_path, monkeypatch, handler)
+        auth = ("ops", "super-secret-ops-pass")
+
+        with session_factory() as session:
+            # 1. Escalated conversation (Ops must be able to take over & reply)
+            s_esc = upsert_shipment_from_ndr(
+                session, _sample_ndr("ESCAWB01"), tenant_api_key="tenant-ops-key"
+            )
+            s_esc.status = "escalated_ops"
+            c_esc = create_conversation(
+                session, "ESCAWB01", channel="web_chat", language="en"
+            )
+            c_esc.state = "escalated_ops"
+            add_message(session, c_esc.id, "agent", "Opener")
+
+            # 2. Resolved conversation (terminal -> takeover & reply must stay 409)
+            s_res = upsert_shipment_from_ndr(
+                session, _sample_ndr("RESAWB01"), tenant_api_key="tenant-ops-key"
+            )
+            s_res.status = "rescued"
+            c_res = create_conversation(
+                session, "RESAWB01", channel="web_chat", language="en"
+            )
+            c_res.state = "resolved"
+
+            # 3. Closed abusive conversation (terminal -> takeover & reply must stay 409)
+            s_abs = upsert_shipment_from_ndr(
+                session, _sample_ndr("ABSAWB01"), tenant_api_key="tenant-ops-key"
+            )
+            s_abs.status = "closed_abusive"
+            c_abs = create_conversation(
+                session, "ABSAWB01", channel="web_chat", language="en"
+            )
+            c_abs.state = "closed_abusive"
+            session.commit()
+
+        with TestClient(app) as client:
+            # Escalated conversation takeover succeeds and transitions to human_takeover
+            tk_esc = client.post(
+                f"/api/ops/conversations/{c_esc.id}/takeover",
+                json={"enabled": True},
+                auth=auth,
+            )
+            assert tk_esc.status_code == 200
+            assert tk_esc.json()["conversation"]["human_takeover"] is True
+            assert tk_esc.json()["conversation"]["state"] == "human_takeover"
+
+            # Manual reply succeeds on escalated conversation after takeover
+            rep_esc = client.post(
+                f"/api/ops/conversations/{c_esc.id}/reply",
+                json={"text": "Hi, Fatima from Dellivery Ops stepping in."},
+                auth=auth,
+            )
+            assert rep_esc.status_code == 200
+            assert rep_esc.json()["message"]["sender"] == "human_ops"
+
+            # Automated reminder remains blocked (409) during takeover / escalation
+            assert (
+                client.post(
+                    f"/api/ops/conversations/{c_esc.id}/reminder", auth=auth
+                ).status_code
+                == 409
+            )
+
+            # Terminal states stay blocked with 409
+            assert (
+                client.post(
+                    f"/api/ops/conversations/{c_res.id}/takeover",
+                    json={"enabled": True},
+                    auth=auth,
+                ).status_code
+                == 409
+            )
+            assert (
+                client.post(
+                    f"/api/ops/conversations/{c_abs.id}/takeover",
+                    json={"enabled": True},
+                    auth=auth,
+                ).status_code
+                == 409
+            )
+    finally:
+        _cleanup_app_state()

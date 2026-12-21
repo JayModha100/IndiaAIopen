@@ -1,12 +1,14 @@
 """Background LOW-priority NDR poller and no-reply reminder/escalation sweep."""
 
 from datetime import datetime, timedelta, timezone
+import json
 import logging
 
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.agent import generate_opener, normalize_language, trigger_no_reply_reminder
-from app.config import settings
+import app.config as config_module
+from app.ledger import compute_api_key_fingerprint
 from app.models import Conversation, Message, Shipment, TimelineEvent
 from app.state_store import (
     CLOSED_CONVERSATION_STATES,
@@ -28,6 +30,38 @@ def _ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(timezone.utc)
 
 
+def _extract_reminder_message_id(event: TimelineEvent | None) -> int | None:
+    if event is None or not event.metadata_json:
+        return None
+    try:
+        meta = json.loads(event.metadata_json)
+    except ValueError:
+        return None
+    if not isinstance(meta, dict):
+        return None
+    raw_id = meta.get("reminder_message_id")
+    if isinstance(raw_id, int):
+        return raw_id
+    return None
+
+
+def _customer_replied_after_reminder(
+    messages: list[Message], reminder_event: TimelineEvent | None
+) -> bool:
+    if reminder_event is None:
+        return False
+    rem_msg_id = _extract_reminder_message_id(reminder_event)
+    rem_dt = _ensure_utc(reminder_event.created_at)
+    for msg in messages:
+        if msg.sender != "customer":
+            continue
+        if rem_msg_id is not None and msg.id > rem_msg_id:
+            return True
+        if _ensure_utc(msg.created_at) > rem_dt:
+            return True
+    return False
+
+
 async def poll_open_ndrs(
     session_factory: sessionmaker[Session],
     tms_client: TMSClient,
@@ -45,10 +79,10 @@ async def poll_open_ndrs(
     effective_key = (
         api_key
         if api_key is not None
-        else (getattr(tms_client, "_default_api_key", "") or settings.tms_api_key)
+        else (getattr(tms_client, "_default_api_key", "") or config_module.settings.tms_api_key)
     )
     conversation_cap = (
-        settings.max_new_conversations_per_poll
+        config_module.settings.max_new_conversations_per_poll
         if max_new_conversations is None
         else max(0, int(max_new_conversations))
     )
@@ -98,6 +132,7 @@ async def poll_open_ndrs(
                 session.query(Conversation)
                 .filter(
                     Conversation.awb == shipment.awb,
+                    Conversation.channel == "web_chat",
                     Conversation.state.notin_(list(CLOSED_CONVERSATION_STATES)),
                 )
                 .first()
@@ -132,23 +167,33 @@ def sweep_no_reply_reminders(
     now_utc: datetime | None = None,
     reminder_after_minutes: int | None = None,
     escalate_after_minutes: int | None = None,
+    *,
+    tenant_api_key: str | None = None,
 ) -> dict[str, int]:
-    """Send 1 reminder or escalate open conversations whose last agent message is unanswered."""
+    """Sweep eligible active web_chat conversations for the active tenant."""
     now = _ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
     rem_minutes = (
-        settings.reminder_after_minutes
+        config_module.settings.reminder_after_minutes
         if reminder_after_minutes is None
         else reminder_after_minutes
     )
     esc_minutes = (
-        settings.escalate_after_minutes
+        config_module.settings.escalate_after_minutes
         if escalate_after_minutes is None
         else escalate_after_minutes
     )
+    effective_key = (
+        config_module.settings.tms_api_key
+        if tenant_api_key is None
+        else tenant_api_key
+    )
+    expected_fp = compute_api_key_fingerprint(effective_key) if effective_key else ""
 
     candidates = (
         session.query(Conversation)
         .filter(
+            Conversation.channel == "web_chat",
+            Conversation.tenant_fingerprint == expected_fp,
             Conversation.state.notin_(list(CLOSED_CONVERSATION_STATES)),
             Conversation.human_takeover.is_(False),
             Conversation.opted_out.is_(False),
@@ -166,18 +211,25 @@ def sweep_no_reply_reminders(
             continue
 
         tenant_fp = conv.tenant_fingerprint or shipment.tenant_fingerprint
+        if tenant_fp != expected_fp:
+            continue
+
         if is_phone_opted_out(
             session, shipment.customer_phone, tenant_fingerprint=tenant_fp
         ):
             continue
 
-        last_msg = (
+        messages = (
             session.query(Message)
             .filter(Message.conversation_id == conv.id)
-            .order_by(Message.created_at.desc(), Message.id.desc())
-            .first()
+            .order_by(Message.id.asc())
+            .all()
         )
-        if last_msg is None or last_msg.sender != "agent":
+        if not messages:
+            continue
+
+        last_msg = messages[-1]
+        if last_msg.sender != "agent":
             continue
 
         if not conv.reminder_sent:
@@ -196,11 +248,15 @@ def sweep_no_reply_reminders(
                 .order_by(TimelineEvent.created_at.desc(), TimelineEvent.id.desc())
                 .first()
             )
-            ref_dt = (
-                _ensure_utc(reminder_event.created_at)
-                if reminder_event is not None
-                else _ensure_utc(last_msg.created_at)
-            )
+            if _customer_replied_after_reminder(messages, reminder_event):
+                # Customer responded after reminder, invalidating the old reminder deadline.
+                # Preserve one-reminder policy and measure escalation from the fresh agent message.
+                ref_dt = _ensure_utc(last_msg.created_at)
+            elif reminder_event is not None:
+                ref_dt = _ensure_utc(reminder_event.created_at)
+            else:
+                ref_dt = _ensure_utc(last_msg.created_at)
+
             if (now - ref_dt) >= timedelta(minutes=esc_minutes):
                 trigger_no_reply_reminder(session, conv.id, now_utc=now)
                 session.refresh(conv)

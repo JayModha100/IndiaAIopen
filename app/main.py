@@ -77,6 +77,7 @@ async def _poller_loop(fastapi_app: FastAPI) -> None:
                     session,
                     reminder_after_minutes=runtime_settings.reminder_after_minutes,
                     escalate_after_minutes=runtime_settings.escalate_after_minutes,
+                    tenant_api_key=runtime_settings.tms_api_key,
                 )
         except asyncio.CancelledError:
             raise
@@ -208,7 +209,10 @@ async def create_eval_conversation(
         except CustomerOptedOutError:
             existing_conv = (
                 session.query(Conversation)
-                .filter(Conversation.awb == shipment.awb)
+                .filter(
+                    Conversation.awb == shipment.awb,
+                    Conversation.channel == "eval",
+                )
                 .order_by(Conversation.started_at.desc())
                 .first()
             )
@@ -239,7 +243,7 @@ async def post_eval_message(
 
     with session_factory() as session:
         conv = session.get(Conversation, conversation_id)
-        if conv is None:
+        if conv is None or conv.channel != "eval":
             raise HTTPException(status_code=404, detail="Conversation not found.")
 
         try:

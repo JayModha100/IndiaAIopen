@@ -157,7 +157,8 @@
 
         const state = conversation ? conversation.state : "opened";
         const optedOut = Boolean(conversation && conversation.opted_out);
-        const closed = optedOut || CLOSED_STATES.has(state);
+        const takeover = Boolean(conversation && conversation.human_takeover);
+        const closed = optedOut || (CLOSED_STATES.has(state) && !(state === "escalated_ops" && takeover));
         const notice = el("chat-status-notice");
         const input = el("chat-input");
         const sendBtn = el("chat-send-btn");

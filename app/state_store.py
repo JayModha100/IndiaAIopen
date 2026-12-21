@@ -14,6 +14,9 @@ from app.pii import redact_pii, sanitize_metadata
 RESOLVED_SHIPMENT_STATUSES: frozenset[str] = frozenset(
     {"rescued", "rto_confirmed", "opted_out"}
 )
+TERMINAL_CONVERSATION_STATES: frozenset[str] = frozenset(
+    {"resolved", "opted_out", "closed_abusive"}
+)
 CLOSED_CONVERSATION_STATES: frozenset[str] = frozenset(
     {"resolved", "opted_out", "escalated_ops", "closed_abusive"}
 )

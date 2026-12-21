@@ -1737,25 +1737,28 @@ def trigger_no_reply_reminder(
         )
         conversation.reminder_sent = True
         session.commit()
+        replies = _save_agent_reply(session, conversation, lang, reminder_text)
+        rem_msg = (
+            session.query(Message)
+            .filter(Message.conversation_id == conversation.id, Message.sender == "agent")
+            .order_by(Message.id.desc())
+            .first()
+        )
         ev = append_timeline_event(
             session,
             awb=shipment.awb,
             event_type="reminder_sent",
             summary="Sent 1 polite no-reply reminder",
             conversation_id=conversation.id,
+            metadata=(
+                {"reminder_message_id": rem_msg.id} if rem_msg is not None else None
+            ),
         )
-        replies = _save_agent_reply(session, conversation, lang, reminder_text)
         if now_utc is not None:
             stamp = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
             ev.created_at = stamp
-            last_msg = (
-                session.query(Message)
-                .filter(Message.conversation_id == conversation.id, Message.sender == "agent")
-                .order_by(Message.id.desc())
-                .first()
-            )
-            if last_msg is not None:
-                last_msg.created_at = stamp
+            if rem_msg is not None:
+                rem_msg.created_at = stamp
             conversation.last_message_at = stamp
             session.commit()
         return replies

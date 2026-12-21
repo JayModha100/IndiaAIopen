@@ -248,6 +248,7 @@ def test_sweep_no_reply_reminders_tracks_last_agent_msg_and_reminder_escalation_
             now_utc=t0 + timedelta(minutes=35),
             reminder_after_minutes=30,
             escalate_after_minutes=60,
+            tenant_api_key="t-key",
         )
         assert res_early == {"reminded": 0, "escalated": 0}
 
@@ -257,6 +258,7 @@ def test_sweep_no_reply_reminders_tracks_last_agent_msg_and_reminder_escalation_
             now_utc=t0 + timedelta(minutes=40),
             reminder_after_minutes=30,
             escalate_after_minutes=60,
+            tenant_api_key="t-key",
         )
         assert res_rem == {"reminded": 1, "escalated": 0}
 
@@ -266,6 +268,7 @@ def test_sweep_no_reply_reminders_tracks_last_agent_msg_and_reminder_escalation_
             now_utc=t0 + timedelta(minutes=75),
             reminder_after_minutes=30,
             escalate_after_minutes=60,
+            tenant_api_key="t-key",
         )
         assert res_mid == {"reminded": 0, "escalated": 0}
 
@@ -276,6 +279,7 @@ def test_sweep_no_reply_reminders_tracks_last_agent_msg_and_reminder_escalation_
             now_utc=t0 + timedelta(minutes=100),
             reminder_after_minutes=30,
             escalate_after_minutes=60,
+            tenant_api_key="t-key",
         )
         assert res_esc == {"reminded": 0, "escalated": 1}
 
@@ -325,6 +329,134 @@ def test_sweep_skips_takeover_opted_out_and_customer_last_message(tmp_path) -> N
             now_utc=t0 + timedelta(minutes=120),
             reminder_after_minutes=30,
             escalate_after_minutes=60,
+            tenant_api_key="t-key",
         )
         assert stats == {"reminded": 0, "escalated": 0}
         assert session.query(TimelineEvent).filter(TimelineEvent.event_type == "reminder_sent").count() == 0
+
+
+def test_sweep_excludes_eval_and_other_tenant_conversations(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'sweep_isolation.db'}"
+    engine = create_db_engine(db_url)
+    init_db(engine)
+    session_factory = create_session_factory(engine)
+
+    t0 = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
+    with session_factory() as session:
+        # 1. Active tenant web_chat (eligible)
+        upsert_shipment_from_ndr(session, _make_ndr(30), tenant_api_key="tenant-alpha")
+        c_web = create_conversation(session, "POLLAWB030", channel="web_chat", language="en")
+        add_message(session, c_web.id, "agent", "Opener web").created_at = t0
+
+        # 2. Active tenant eval conversation (must NEVER be swept)
+        upsert_shipment_from_ndr(session, _make_ndr(31), tenant_api_key="tenant-alpha")
+        c_eval = create_conversation(
+            session,
+            "POLLAWB031",
+            channel="eval",
+            language="en",
+            eval_tms_api_key="tenant-alpha",
+        )
+        add_message(session, c_eval.id, "agent", "Opener eval").created_at = t0
+
+        # 3. Other tenant web_chat (must NEVER be swept by tenant-alpha)
+        upsert_shipment_from_ndr(session, _make_ndr(32), tenant_api_key="tenant-beta")
+        c_other = create_conversation(session, "POLLAWB032", channel="web_chat", language="en")
+        add_message(session, c_other.id, "agent", "Opener beta").created_at = t0
+        session.commit()
+
+        s1 = sweep_no_reply_reminders(
+            session,
+            now_utc=t0 + timedelta(minutes=35),
+            reminder_after_minutes=30,
+            escalate_after_minutes=60,
+            tenant_api_key="tenant-alpha",
+        )
+        assert s1 == {"reminded": 1, "escalated": 0}
+
+        s2 = sweep_no_reply_reminders(
+            session,
+            now_utc=t0 + timedelta(minutes=100),
+            reminder_after_minutes=30,
+            escalate_after_minutes=60,
+            tenant_api_key="tenant-alpha",
+        )
+        assert s2 == {"reminded": 0, "escalated": 1}
+
+        for conv in (c_web, c_eval, c_other):
+            session.refresh(conv)
+        assert c_web.reminder_sent is True and c_web.state == "escalated_ops"
+        assert c_eval.reminder_sent is False and c_eval.state == "opened"
+        assert c_other.reminder_sent is False and c_other.state == "opened"
+
+
+def test_sweep_customer_reply_invalidates_prior_reminder_and_prevents_premature_escalation(
+    tmp_path,
+) -> None:
+    db_url = f"sqlite:///{tmp_path / 'sweep_replied.db'}"
+    engine = create_db_engine(db_url)
+    init_db(engine)
+    session_factory = create_session_factory(engine)
+
+    t0 = datetime(2026, 12, 21, 9, 0, tzinfo=timezone.utc)
+    with session_factory() as session:
+        upsert_shipment_from_ndr(session, _make_ndr(40), tenant_api_key="tenant-alpha")
+        conv = create_conversation(session, "POLLAWB040", channel="web_chat", language="en")
+        add_message(session, conv.id, "agent", "Opener").created_at = t0
+        session.commit()
+
+        # T+35m -> 1st reminder sent
+        r1 = sweep_no_reply_reminders(
+            session,
+            now_utc=t0 + timedelta(minutes=35),
+            reminder_after_minutes=30,
+            escalate_after_minutes=60,
+            tenant_api_key="tenant-alpha",
+        )
+        assert r1 == {"reminded": 1, "escalated": 0}
+
+        # Customer responds at T+95m (60m after reminder) and agent replies at T+95m
+        m_cust = add_message(session, conv.id, "customer", "Can we do tomorrow?")
+        m_cust.created_at = t0 + timedelta(minutes=95)
+        m_agent = add_message(session, conv.id, "agent", "Please choose morning, afternoon, or evening.")
+        m_agent.created_at = t0 + timedelta(minutes=95)
+        conv.last_message_at = t0 + timedelta(minutes=95)
+        session.commit()
+
+        # T+96m (1 min after fresh agent reply, 61 min after historical reminder!):
+        # MUST NOT escalate prematurely and MUST NOT send a second reminder!
+        r2 = sweep_no_reply_reminders(
+            session,
+            now_utc=t0 + timedelta(minutes=96),
+            reminder_after_minutes=30,
+            escalate_after_minutes=60,
+            tenant_api_key="tenant-alpha",
+        )
+        assert r2 == {"reminded": 0, "escalated": 0}
+        session.refresh(conv)
+        assert conv.state != "escalated_ops"
+        assert conv.reminder_sent is True
+
+        # T+130m (35 min after fresh agent reply): still no 2nd reminder, no escalation
+        r3 = sweep_no_reply_reminders(
+            session,
+            now_utc=t0 + timedelta(minutes=130),
+            reminder_after_minutes=30,
+            escalate_after_minutes=60,
+            tenant_api_key="tenant-alpha",
+        )
+        assert r3 == {"reminded": 0, "escalated": 0}
+        assert session.query(TimelineEvent).filter(TimelineEvent.event_type == "reminder_sent").count() == 1
+
+        # T+155m (full 60 min silence after fresh agent reply): escalates without 2nd reminder
+        r4 = sweep_no_reply_reminders(
+            session,
+            now_utc=t0 + timedelta(minutes=155),
+            reminder_after_minutes=30,
+            escalate_after_minutes=60,
+            tenant_api_key="tenant-alpha",
+        )
+        assert r4 == {"reminded": 0, "escalated": 1}
+        session.refresh(conv)
+        assert conv.state == "escalated_ops"
+        assert session.query(TimelineEvent).filter(TimelineEvent.event_type == "reminder_sent").count() == 1

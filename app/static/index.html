@@ -182,7 +182,7 @@
 
   <script>
     (function () {
-      const CLOSED_STATES = new Set(["resolved", "opted_out", "escalated_ops", "closed_abusive"]);
+      const TERMINAL_STATES = new Set(["resolved", "opted_out", "closed_abusive"]);
       let selectedConversationId = null;
       let currentDetail = null;
       const knownBrands = new Set();
@@ -364,10 +364,17 @@
 
         const addrParts = [ship.address_line1, ship.address_landmark, ship.address_city, ship.address_pincode].filter(Boolean);
         el("detail-address").textContent = addrParts.length ? "Address: " + addrParts.join(", ") : "";
-        el("open-chat-link").href = "/chat?conversation_id=" + encodeURIComponent(conv.id);
+        const chatLink = el("open-chat-link");
+        if (conv.channel === "web_chat") {
+          chatLink.href = "/chat?conversation_id=" + encodeURIComponent(conv.id);
+          chatLink.classList.remove("hidden");
+        } else {
+          chatLink.href = "#";
+          chatLink.classList.add("hidden");
+        }
 
         const isOptedOut = Boolean(conv.opted_out || ship.status === "opted_out");
-        const isClosed = CLOSED_STATES.has(conv.state);
+        const isTerminal = TERMINAL_STATES.has(conv.state);
 
         const takeoverBtn = el("takeover-btn");
         if (conv.human_takeover) {
@@ -377,10 +384,16 @@
           takeoverBtn.textContent = "Enable Human Takeover";
           takeoverBtn.className = "text-xs font-semibold px-3 py-1.5 rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 transition";
         }
-        takeoverBtn.disabled = isOptedOut || isClosed;
+        takeoverBtn.disabled = isOptedOut || isTerminal;
+        takeoverBtn.classList.toggle("opacity-40", takeoverBtn.disabled);
 
         const reminderBtn = el("reminder-btn");
-        reminderBtn.disabled = isOptedOut || isClosed || Boolean(conv.human_takeover);
+        reminderBtn.disabled =
+          isOptedOut ||
+          isTerminal ||
+          conv.state === "escalated_ops" ||
+          conv.channel !== "web_chat" ||
+          Boolean(conv.human_takeover);
         reminderBtn.classList.toggle("opacity-40", reminderBtn.disabled);
 
         const banner = el("detail-banner");
@@ -388,9 +401,13 @@
           banner.textContent = "Customer opted out (STOP). Outbound replies and reminders are permanently disabled.";
           banner.className = "text-xs font-medium px-3 py-2 rounded-md bg-rose-50 text-rose-800 border border-rose-200";
           banner.classList.remove("hidden");
-        } else if (conv.human_takeover && !isClosed) {
+        } else if (conv.human_takeover && !isTerminal) {
           banner.textContent = "Human Takeover is ACTIVE. AI auto-replies and automated reminders are paused.";
           banner.className = "text-xs font-medium px-3 py-2 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200";
+          banner.classList.remove("hidden");
+        } else if (conv.state === "escalated_ops") {
+          banner.textContent = "Escalated to Ops. Enable Human Takeover to reply manually to this customer.";
+          banner.className = "text-xs font-medium px-3 py-2 rounded-md bg-amber-50 text-amber-800 border border-amber-200";
           banner.classList.remove("hidden");
         } else {
           banner.classList.add("hidden");
@@ -398,12 +415,12 @@
 
         const replyInput = el("ops-reply-input");
         const replySubmit = el("ops-reply-submit");
-        const canReply = Boolean(conv.human_takeover) && !isOptedOut && !isClosed;
+        const canReply = Boolean(conv.human_takeover) && !isOptedOut && !isTerminal;
         replyInput.disabled = !canReply;
         replySubmit.disabled = !canReply;
         replyInput.placeholder = isOptedOut
           ? "Blocked: customer has opted out"
-          : isClosed
+          : isTerminal
           ? "Conversation closed (" + conv.state + ")"
           : conv.human_takeover
           ? "Type manual ops reply..."
