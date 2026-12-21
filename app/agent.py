@@ -709,6 +709,7 @@ async def _execute_confirmed_action(
             type(exc).__name__,
         )
         conversation.state = "escalated_ops"
+        conversation.eval_tms_api_key = None
         shipment.status = "escalated_ops"
         session.commit()
         append_timeline_event(
@@ -860,6 +861,7 @@ async def _handle_address_flow(
                 },
             )
             conversation.state = "escalated_ops"
+            conversation.eval_tms_api_key = None
             shipment.status = "escalated_ops"
             session.commit()
             append_timeline_event(

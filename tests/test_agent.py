@@ -515,11 +515,15 @@ def test_prepaid_rto_no_promise_redirect_no_reply_and_tms_failure_escalation(
                 assert s.get(Shipment, "NR1").status == "escalated_ops"
                 assert s.get(Shipment, "NR1").outcome_action == "no_reply"
 
-        # TMS write failure on confirmation -> do NOT resolve, keep pending_action, escalate to ops
+        # TMS write failure on confirmation -> do NOT resolve, keep pending_action, clear eval key, escalate to ops
         async with _mock_tms(SessionFactory, fail_writes=True) as tms_fail:
             with SessionFactory() as s:
-                upsert_shipment_from_ndr(s, _ndr("FAIL1", phone="9000000046"))
-                c_fail = create_conversation(s, "FAIL1")
+                upsert_shipment_from_ndr(
+                    s, _ndr("FAIL1", phone="9000000046"), tenant_api_key="eval-fail-write"
+                )
+                c_fail = create_conversation(
+                    s, "FAIL1", channel="eval", eval_tms_api_key="eval-fail-write"
+                )
                 await handle_customer_message(
                     s, tms_fail, None, c_fail.id, "tomorrow morning", now_ist=MONDAY_NOW
                 )
@@ -531,10 +535,56 @@ def test_prepaid_rto_no_promise_redirect_no_reply_and_tms_failure_escalation(
                 assert conv_obj.state == "escalated_ops"
                 assert conv_obj.resolved_at is None
                 assert conv_obj.pending_action_json is not None
+                assert conv_obj.eval_tms_api_key is None
                 assert s.get(Shipment, "FAIL1").status == "escalated_ops"
                 assert any(
                     e.event_type == "tms_writeback_failed"
                     for e in get_shipment_timeline(s, "FAIL1")
+                )
+
+        # Pincode lookup failure -> do NOT resolve, keep draft, clear eval key, escalate to ops
+        def fail_pin_handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(500, json={"error": "pincode service down"})
+
+        async def no_sleep(_: float) -> None:
+            return None
+
+        async with TMSClient(
+            base_url="https://tms.example",
+            api_key="",
+            session_factory=SessionFactory,
+            transport=httpx.MockTransport(fail_pin_handler),
+            max_retries=1,
+            sleep_fn=no_sleep,
+            jitter_fn=lambda _: 0.0,
+        ) as tms_pin_fail:
+            with SessionFactory() as s:
+                upsert_shipment_from_ndr(
+                    s,
+                    _ndr("FAIL_PIN", reason_code="ADDRESS_ISSUE", phone="9000000047"),
+                    tenant_api_key="eval-fail-pin",
+                )
+                c_pfail = create_conversation(
+                    s, "FAIL_PIN", channel="eval", eval_tms_api_key="eval-fail-pin"
+                )
+                r_pfail = await handle_customer_message(
+                    s,
+                    tms_pin_fail,
+                    None,
+                    c_pfail.id,
+                    "Flat 302, Shanti Apartments, Sector 21, near SBI ATM, 400021",
+                    now_ist=MONDAY_NOW,
+                )
+                assert "could not verify" in r_pfail[0].lower()
+                pfail_obj = s.get(Conversation, c_pfail.id)
+                assert pfail_obj.state == "escalated_ops"
+                assert pfail_obj.resolved_at is None
+                assert pfail_obj.pending_action_json is not None
+                assert pfail_obj.eval_tms_api_key is None
+                assert s.get(Shipment, "FAIL_PIN").status == "escalated_ops"
+                assert any(
+                    e.event_type == "tms_writeback_failed"
+                    for e in get_shipment_timeline(s, "FAIL_PIN")
                 )
 
     try:

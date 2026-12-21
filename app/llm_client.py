@@ -186,100 +186,112 @@ class GeminiLLMClient:
 
         deadline = self._clock_fn() + self._total_timeout_seconds
 
-        async with httpx.AsyncClient(
-            base_url=self._base_url,
-            transport=self._transport,
-        ) as client:
-            for attempt in range(self._max_retries + 1):
-                remaining = deadline - self._clock_fn()
-                if remaining <= 0:
-                    return None
+        try:
+            async with asyncio.timeout(self._total_timeout_seconds):
+                async with httpx.AsyncClient(
+                    base_url=self._base_url,
+                    transport=self._transport,
+                ) as client:
+                    for attempt in range(self._max_retries + 1):
+                        remaining = deadline - self._clock_fn()
+                        if remaining <= 0:
+                            return None
 
-                try:
-                    response = await client.post(
-                        path,
-                        headers=headers,
-                        json=request_body,
-                        timeout=min(remaining, self._total_timeout_seconds),
-                    )
-                except (httpx.TimeoutException, httpx.TransportError) as exc:
-                    logger.warning("Gemini request failed (%s)", type(exc).__name__)
-                    if attempt >= self._max_retries:
-                        return None
-                    delay = min(
-                        self._base_backoff_seconds * (2**attempt),
-                        max(0.0, deadline - self._clock_fn()),
-                    )
-                    if delay <= 0:
-                        return None
-                    await self._sleep_fn(delay)
-                    continue
+                        try:
+                            response = await client.post(
+                                path,
+                                headers=headers,
+                                json=request_body,
+                                timeout=min(remaining, self._total_timeout_seconds),
+                            )
+                        except (httpx.TimeoutException, httpx.TransportError) as exc:
+                            logger.warning("Gemini request failed (%s)", type(exc).__name__)
+                            if attempt >= self._max_retries:
+                                return None
+                            delay = min(
+                                self._base_backoff_seconds * (2**attempt),
+                                max(0.0, deadline - self._clock_fn()),
+                            )
+                            if delay <= 0:
+                                return None
+                            await self._sleep_fn(delay)
+                            continue
 
-                if response.status_code == 429:
-                    if attempt >= self._max_retries:
-                        return None
-                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-                    remaining_after = deadline - self._clock_fn()
-                    if retry_after > remaining_after or remaining_after <= 0:
-                        return None
-                    await self._sleep_fn(retry_after)
-                    continue
+                        if response.status_code == 429:
+                            if attempt >= self._max_retries:
+                                return None
+                            retry_after = _parse_retry_after(
+                                response.headers.get("Retry-After")
+                            )
+                            remaining_after = deadline - self._clock_fn()
+                            if retry_after > remaining_after or remaining_after <= 0:
+                                return None
+                            await self._sleep_fn(retry_after)
+                            continue
 
-                if response.status_code >= 500:
-                    if attempt >= self._max_retries:
-                        return None
-                    delay = min(
-                        self._base_backoff_seconds * (2**attempt),
-                        max(0.0, deadline - self._clock_fn()),
-                    )
-                    if delay <= 0:
-                        return None
-                    await self._sleep_fn(delay)
-                    continue
+                        if response.status_code >= 500:
+                            if attempt >= self._max_retries:
+                                return None
+                            delay = min(
+                                self._base_backoff_seconds * (2**attempt),
+                                max(0.0, deadline - self._clock_fn()),
+                            )
+                            if delay <= 0:
+                                return None
+                            await self._sleep_fn(delay)
+                            continue
 
-                if not (200 <= response.status_code < 300):
-                    return None
+                        if not (200 <= response.status_code < 300):
+                            return None
 
-                try:
-                    raw_json = response.json()
-                except ValueError:
-                    return None
+                        try:
+                            raw_json = response.json()
+                        except ValueError:
+                            return None
 
-                parsed = _extract_json_payload(raw_json)
-                if parsed is None:
-                    return None
+                        parsed = _extract_json_payload(raw_json)
+                        if parsed is None:
+                            return None
 
-                intent = parsed.get("intent")
-                if intent not in VALID_LLM_INTENTS:
-                    intent = "unclear"
+                        intent = parsed.get("intent")
+                        if intent not in VALID_LLM_INTENTS:
+                            intent = "unclear"
 
-                detected_lang = parsed.get("language")
-                if detected_lang not in VALID_LLM_LANGUAGES:
-                    detected_lang = language if language in VALID_LLM_LANGUAGES else "en"
+                        detected_lang = parsed.get("language")
+                        if detected_lang not in VALID_LLM_LANGUAGES:
+                            detected_lang = (
+                                language if language in VALID_LLM_LANGUAGES else "en"
+                            )
 
-                slot = parsed.get("slot")
-                if slot not in VALID_LLM_SLOTS:
-                    slot = None
+                        slot = parsed.get("slot")
+                        if slot not in VALID_LLM_SLOTS:
+                            slot = None
 
-                day_offset = parsed.get("day_offset")
-                if not isinstance(day_offset, int) or isinstance(day_offset, bool):
-                    day_offset = None
+                        day_offset = parsed.get("day_offset")
+                        if not isinstance(day_offset, int) or isinstance(day_offset, bool):
+                            day_offset = None
 
-                date_str = parsed.get("date_str")
-                if not isinstance(date_str, str):
-                    date_str = None
+                        date_str = parsed.get("date_str")
+                        if not isinstance(date_str, str):
+                            date_str = None
 
-                reply_text = parsed.get("reply_text")
-                if not isinstance(reply_text, str) or not reply_text.strip():
-                    reply_text = None
+                        reply_text = parsed.get("reply_text")
+                        if not isinstance(reply_text, str) or not reply_text.strip():
+                            reply_text = None
 
-                return LLMClassification(
-                    intent=intent,
-                    language=detected_lang,
-                    day_offset=day_offset,
-                    date_str=date_str,
-                    slot=slot,
-                    reply_text=reply_text,
-                )
+                        return LLMClassification(
+                            intent=intent,
+                            language=detected_lang,
+                            day_offset=day_offset,
+                            date_str=date_str,
+                            slot=slot,
+                            reply_text=reply_text,
+                        )
+        except TimeoutError:
+            logger.warning(
+                "Gemini request exceeded total %.2fs deadline",
+                self._total_timeout_seconds,
+            )
+            return None
 
         return None

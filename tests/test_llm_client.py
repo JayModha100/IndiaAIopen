@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 
 import httpx
 
@@ -143,5 +144,35 @@ def test_llm_client_returns_none_when_key_missing_or_budget_exceeded_or_unsafe()
         )
         assert res is None
         assert http_calls[0] == 1
+
+    asyncio.run(run())
+
+
+def test_llm_client_enforces_overall_deadline_with_slow_transport() -> None:
+    class SlowTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.25)
+            return httpx.Response(200, json={"candidates": []})
+
+    async def run() -> None:
+        client = GeminiLLMClient(
+            api_key="test-key",
+            model="gemini-2.5-flash",
+            total_timeout_seconds=0.05,
+            transport=SlowTransport(),
+        )
+        t0 = time.monotonic()
+        res = await client.classify_and_extract(
+            redacted_text="What is the cricket score?",
+            history=[],
+            reason_code="CUSTOMER_NOT_REACHABLE",
+            brand="Wakefit",
+            cod_amount=300,
+            valid_dates=["2026-12-21"],
+            language="en",
+        )
+        elapsed = time.monotonic() - t0
+        assert res is None
+        assert elapsed < 0.15
 
     asyncio.run(run())
