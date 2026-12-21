@@ -1,0 +1,131 @@
+"""SQLAlchemy 2.0 ORM models for shipments, conversations, messages, and timeline events."""
+
+from datetime import datetime, timezone
+import uuid
+
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.db import Base
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Shipment(Base):
+    """Persisted COD NDR shipment state."""
+
+    __tablename__ = "shipments"
+    __table_args__ = (
+        Index("ix_shipments_tenant_phone", "tenant_fingerprint", "customer_phone"),
+    )
+
+    awb: Mapped[str] = mapped_column(String(64), primary_key=True)
+    tenant_fingerprint: Mapped[str] = mapped_column(
+        String(64), index=True, nullable=False, default=""
+    )
+    ndr_id: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
+    brand: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    reason_code: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    courier_remark: Mapped[str | None] = mapped_column(Text, nullable=True)
+    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    attempted_at: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    payment_mode: Mapped[str] = mapped_column(String(32), nullable=False, default="COD")
+    cod_amount: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    customer_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    customer_phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    preferred_language: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    address_line1: Mapped[str | None] = mapped_column(Text, nullable=True)
+    address_landmark: Mapped[str | None] = mapped_column(Text, nullable=True)
+    address_city: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    address_pincode: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    address_corrected: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
+    items_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(
+        String(32), index=True, nullable=False, default="open"
+    )
+    outcome_action: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class Conversation(Base):
+    """Persisted customer conversation session for a shipment."""
+
+    __tablename__ = "conversations"
+
+    id: Mapped[str] = mapped_column(
+        String(64), primary_key=True, default=lambda: str(uuid.uuid4())
+    )
+    awb: Mapped[str] = mapped_column(
+        String(64), ForeignKey("shipments.awb"), index=True, nullable=False
+    )
+    tenant_fingerprint: Mapped[str] = mapped_column(
+        String(64), index=True, nullable=False, default=""
+    )
+    channel: Mapped[str] = mapped_column(String(32), nullable=False, default="web_chat")
+    language: Mapped[str] = mapped_column(String(32), nullable=False, default="en")
+    state: Mapped[str] = mapped_column(
+        String(32), index=True, nullable=False, default="opened"
+    )
+    pending_action_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reminder_sent: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    human_takeover: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    opted_out: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    eval_tms_api_key: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_message_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+
+class Message(Base):
+    """Persisted chat message with mandatory PII-redacted text."""
+
+    __tablename__ = "messages"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id"), index=True, nullable=False
+    )
+    sender: Mapped[str] = mapped_column(String(32), nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    redacted_text: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class TimelineEvent(Base):
+    """Persisted PII-sanitized audit timeline event per shipment."""
+
+    __tablename__ = "timeline_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    awb: Mapped[str] = mapped_column(
+        String(64), ForeignKey("shipments.awb"), index=True, nullable=False
+    )
+    conversation_id: Mapped[str | None] = mapped_column(
+        String(64), index=True, nullable=True
+    )
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )

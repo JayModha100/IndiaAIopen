@@ -39,8 +39,9 @@ SessionLocal = create_session_factory(engine)
 
 def init_db(target_engine: Engine | None = None) -> None:
     """Idempotently create all registered database tables."""
-    # Ensure ledger model is imported before metadata.create_all
+    # Ensure all SQLAlchemy models are imported before metadata.create_all
     import app.ledger  # noqa: F401
+    import app.models  # noqa: F401
 
     bind_engine = target_engine or engine
     Base.metadata.create_all(bind=bind_engine)
