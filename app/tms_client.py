@@ -85,8 +85,8 @@ class _KeyRateLimiter:
         self._state_lock = asyncio.Lock()
         self._sleeper_seq: int | None = None
 
-    def _prune_locked(self, now: float) -> None:
-        cutoff = now - self._window_seconds
+    def _prune_locked(self, now: float, window_seconds: float) -> None:
+        cutoff = now - window_seconds
         while self._timestamps and self._timestamps[0] <= cutoff:
             self._timestamps.popleft()
 
@@ -94,24 +94,40 @@ class _KeyRateLimiter:
         if self._waiters:
             self._waiters[0][2].set()
 
-    async def acquire(self, priority: int) -> None:
+    async def acquire(
+        self,
+        priority: int,
+        *,
+        max_requests: int | None = None,
+        window_seconds: float | None = None,
+        clock_fn: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+    ) -> None:
         """Acquire a rate-limiter slot, prioritizing HIGH (0) over LOW (1)."""
         my_seq = next(self._seq)
         my_event = asyncio.Event()
+        active_clock = clock_fn or self._clock_fn
+        active_sleep = sleep_fn or self._sleep_fn
 
         async with self._state_lock:
+            if max_requests is not None:
+                self._max_requests = min(self._max_requests, max_requests)
+            if window_seconds is not None:
+                self._window_seconds = max(self._window_seconds, float(window_seconds))
             heapq.heappush(self._waiters, (priority, my_seq, my_event))
 
         try:
             while True:
                 wait_for: float | None = None
                 async with self._state_lock:
-                    now = self._clock_fn()
-                    self._prune_locked(now)
+                    now = active_clock()
+                    eff_limit = self._max_requests
+                    eff_window = self._window_seconds
+                    self._prune_locked(now, eff_window)
                     _head_priority, head_seq, _ = self._waiters[0]
                     is_head = head_seq == my_seq
 
-                    if is_head and len(self._timestamps) < self._max_requests:
+                    if is_head and len(self._timestamps) < eff_limit:
                         heapq.heappop(self._waiters)
                         self._timestamps.append(now)
                         self._wake_head_locked()
@@ -119,7 +135,7 @@ class _KeyRateLimiter:
 
                     if is_head and self._sleeper_seq is None:
                         oldest = self._timestamps[0]
-                        wait_for = max(0.0, (oldest + self._window_seconds) - now)
+                        wait_for = max(0.0, (oldest + eff_window) - now)
                         self._sleeper_seq = my_seq
                     else:
                         if self._sleeper_seq is None:
@@ -127,7 +143,7 @@ class _KeyRateLimiter:
                         my_event.clear()
 
                 if wait_for is not None:
-                    await self._sleep_fn(wait_for)
+                    await active_sleep(wait_for)
                     async with self._state_lock:
                         if self._sleeper_seq == my_seq:
                             self._sleeper_seq = None
@@ -160,36 +176,60 @@ class PriorityRateLimiter:
         self._sleep_fn = sleep_fn
         self._buckets: dict[str, _KeyRateLimiter] = {}
 
-    async def acquire(self, api_key: str, priority: int) -> None:
+    def get_bucket(
+        self,
+        api_key: str,
+        *,
+        max_requests: int | None = None,
+        window_seconds: float | None = None,
+        clock_fn: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+    ) -> _KeyRateLimiter:
         bucket_key = compute_api_key_fingerprint(api_key)
         bucket = self._buckets.get(bucket_key)
         if bucket is None:
             bucket = _KeyRateLimiter(
-                max_requests=self._max_requests,
-                window_seconds=self._window_seconds,
-                clock_fn=self._clock_fn,
-                sleep_fn=self._sleep_fn,
+                max_requests=self._max_requests if max_requests is None else max_requests,
+                window_seconds=(
+                    self._window_seconds if window_seconds is None else float(window_seconds)
+                ),
+                clock_fn=clock_fn or self._clock_fn,
+                sleep_fn=sleep_fn or self._sleep_fn,
             )
             self._buckets[bucket_key] = bucket
-        await bucket.acquire(priority)
+        return bucket
+
+    async def acquire(
+        self,
+        api_key: str,
+        priority: int,
+        *,
+        max_requests: int | None = None,
+        window_seconds: float | None = None,
+        clock_fn: Callable[[], float] | None = None,
+        sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+    ) -> None:
+        bucket = self.get_bucket(
+            api_key,
+            max_requests=max_requests,
+            window_seconds=window_seconds,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+        )
+        await bucket.acquire(
+            priority,
+            max_requests=max_requests,
+            window_seconds=window_seconds,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+        )
 
 
 class _SharedCoordinator:
     """Process-wide (per event loop) rate-limiter and write-lock coordinator."""
 
-    def __init__(
-        self,
-        rate_limit_rpm: int,
-        rate_window_seconds: float,
-        clock_fn: Callable[[], float],
-        sleep_fn: Callable[[float], Awaitable[None]],
-    ) -> None:
-        self.rate_limiter = PriorityRateLimiter(
-            max_requests=rate_limit_rpm,
-            window_seconds=rate_window_seconds,
-            clock_fn=clock_fn,
-            sleep_fn=sleep_fn,
-        )
+    def __init__(self) -> None:
+        self.rate_limiter = PriorityRateLimiter()
         self.write_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     def get_write_lock(self, api_key: str, awb: str) -> asyncio.Lock:
@@ -202,33 +242,17 @@ class _SharedCoordinator:
 
 
 _LOOP_COORDINATORS: weakref.WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[tuple[int, float], _SharedCoordinator]
+    asyncio.AbstractEventLoop, _SharedCoordinator
 ] = weakref.WeakKeyDictionary()
 
 
-def _get_shared_coordinator(
-    rate_limit_rpm: int,
-    rate_window_seconds: float,
-    clock_fn: Callable[[], float],
-    sleep_fn: Callable[[float], Awaitable[None]],
-) -> _SharedCoordinator:
-    """Return the shared coordinator for the active event loop and rate config."""
+def _get_shared_coordinator() -> _SharedCoordinator:
+    """Return the single shared coordinator for the active event loop."""
     loop = asyncio.get_running_loop()
-    loop_map = _LOOP_COORDINATORS.get(loop)
-    if loop_map is None:
-        loop_map = {}
-        _LOOP_COORDINATORS[loop] = loop_map
-
-    config_key = (rate_limit_rpm, float(rate_window_seconds))
-    coordinator = loop_map.get(config_key)
+    coordinator = _LOOP_COORDINATORS.get(loop)
     if coordinator is None:
-        coordinator = _SharedCoordinator(
-            rate_limit_rpm=rate_limit_rpm,
-            rate_window_seconds=rate_window_seconds,
-            clock_fn=clock_fn,
-            sleep_fn=sleep_fn,
-        )
-        loop_map[config_key] = coordinator
+        coordinator = _SharedCoordinator()
+        _LOOP_COORDINATORS[loop] = coordinator
     return coordinator
 
 
@@ -312,12 +336,7 @@ class TMSClient:
         return resolved
 
     def _coordinator(self) -> _SharedCoordinator:
-        return _get_shared_coordinator(
-            rate_limit_rpm=self._rate_limit_rpm,
-            rate_window_seconds=self._rate_window_seconds,
-            clock_fn=self._clock_fn,
-            sleep_fn=self._sleep_fn,
-        )
+        return _get_shared_coordinator()
 
     async def _request_with_retry(
         self,
@@ -342,7 +361,14 @@ class TMSClient:
         last_error_msg = "Unknown TMS transport error"
 
         for attempt in range(self._max_retries + 1):
-            await coordinator.rate_limiter.acquire(rate_key, priority)
+            await coordinator.rate_limiter.acquire(
+                rate_key,
+                priority,
+                max_requests=self._rate_limit_rpm,
+                window_seconds=self._rate_window_seconds,
+                clock_fn=self._clock_fn,
+                sleep_fn=self._sleep_fn,
+            )
             if on_attempt is not None:
                 on_attempt()
 

@@ -597,6 +597,81 @@ def test_cross_client_shared_rate_limiter_and_write_lock(tmp_path: Path) -> None
         eng.dispose()
 
 
+def test_cross_client_differing_rate_configs_share_lock_and_rate_limiter(
+    tmp_path: Path,
+) -> None:
+    SessionFactory, eng = _setup_db(tmp_path)
+    now_ist = datetime(2026, 12, 21, 10, 0, tzinfo=IST)
+    clock = [0.0]
+    sleeps: list[float] = []
+    post_calls = [0]
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    class SlowWriteTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                post_calls[0] += 1
+                await asyncio.sleep(0.02)
+                return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED"})
+            return httpx.Response(200, json={"awb": "AWB_DIFF"})
+
+    async def run() -> None:
+        c_strict = TMSClient(
+            base_url="https://tms.example",
+            api_key="shared-tenant",
+            session_factory=SessionFactory,
+            transport=SlowWriteTransport(),
+            rate_limit_rpm=2,
+            rate_window_seconds=60.0,
+            sleep_fn=fake_sleep,
+            clock_fn=lambda: clock[0],
+        )
+        c_looser = TMSClient(
+            base_url="https://tms.example",
+            api_key="shared-tenant",
+            session_factory=SessionFactory,
+            transport=SlowWriteTransport(),
+            rate_limit_rpm=10,
+            rate_window_seconds=30.0,
+            sleep_fn=fake_sleep,
+            clock_fn=lambda: clock[0],
+        )
+        async with c_strict, c_looser:
+            # Verify both clients resolve to the exact same lock and bucket objects
+            coord1 = c_strict._coordinator()
+            coord2 = c_looser._coordinator()
+            assert coord1.get_write_lock("shared-tenant", "AWB_DIFF") is coord2.get_write_lock(
+                "shared-tenant", "AWB_DIFF"
+            )
+            assert coord1.rate_limiter.get_bucket(
+                "shared-tenant"
+            ) is coord2.rate_limiter.get_bucket("shared-tenant")
+
+            # Concurrent identical writes across differing-config clients share lock -> 1 POST
+            r1, r2 = await asyncio.gather(
+                c_strict.schedule_reattempt("AWB_DIFF", "2026-12-22", "morning", now_ist=now_ist),
+                c_looser.schedule_reattempt("AWB_DIFF", "2026-12-22", "morning", now_ist=now_ist),
+            )
+            assert r1 == r2 == {"status": "REATTEMPT_SCHEDULED"}
+
+            # Budget tightened to min(2, 10)=2 across max(60, 30)=60s:
+            # 1 slot used by write + 1 read = 2 slots; 3rd call via c_looser must sleep 60s!
+            await c_looser.get_shipment("AWB_DIFF")
+            await c_looser.get_shipment("AWB_DIFF")
+
+    try:
+        asyncio.run(run())
+        assert post_calls[0] == 1
+        assert sleeps == [60.0]
+        with SessionFactory() as s:
+            assert s.query(WritebackEntry).filter_by(awb="AWB_DIFF").count() == 1
+    finally:
+        eng.dispose()
+
+
 def test_date_a_then_b_then_a_makes_three_tms_writes(tmp_path: Path) -> None:
     SessionFactory, eng = _setup_db(tmp_path)
     now_ist = datetime(2026, 12, 21, 10, 0, tzinfo=IST)

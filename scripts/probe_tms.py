@@ -12,9 +12,9 @@ from app.config import settings
 
 IST = ZoneInfo("Asia/Kolkata")
 
-_SAFE_MUTATION_FIELDS = ("awb", "status", "next_attempt", "payment_mode", "opted_out", "error")
-_SAFE_TIMELINE_DETAIL_EVENTS = frozenset({"DELIVERY_FAILED", "REATTEMPT_SCHEDULED"})
-_SAFE_PINCODE_FIELDS = ("pincode", "valid", "serviceable", "error")
+_SAFE_MUTATION_FIELDS = ("awb", "status", "payment_mode", "opted_out")
+_SAFE_NEXT_ATTEMPT_FIELDS = ("date", "slot")
+_SAFE_PINCODE_FIELDS = ("pincode", "valid", "serviceable")
 
 
 def _next_valid_ist_date() -> str:
@@ -35,31 +35,58 @@ def _past_slot_for_today(now_ist: datetime) -> tuple[str, str]:
     return today_str, "morning"
 
 
+def _extract_safe_error_code(data: dict) -> dict[str, str] | None:
+    """Extract only error.code (never arbitrary error.message) if present."""
+    err = data.get("error")
+    if isinstance(err, dict) and isinstance(err.get("code"), str):
+        return {"code": err["code"]}
+    return None
+
+
 def _sanitize_mutation_response(resp: httpx.Response) -> str:
-    """Allowlist only non-PII fields from a mutation response."""
+    """Allowlist only non-PII scalar/nested fields from a mutation response."""
     try:
         data = resp.json()
     except ValueError:
         return json.dumps({"non_json_status": resp.status_code})
     if not isinstance(data, dict):
         return json.dumps({"unexpected_type": type(data).__name__})
-    sanitized = {k: data[k] for k in _SAFE_MUTATION_FIELDS if k in data}
+
+    sanitized: dict[str, object] = {}
+    for key in _SAFE_MUTATION_FIELDS:
+        val = data.get(key)
+        if isinstance(val, (str, bool, int, float)):
+            sanitized[key] = val
+
+    next_attempt = data.get("next_attempt")
+    if isinstance(next_attempt, dict):
+        sanitized["next_attempt"] = {
+            k: next_attempt[k]
+            for k in _SAFE_NEXT_ATTEMPT_FIELDS
+            if isinstance(next_attempt.get(k), str)
+        }
+
+    safe_err = _extract_safe_error_code(data)
+    if safe_err is not None:
+        sanitized["error"] = safe_err
+
     return json.dumps(sanitized, separators=(",", ":"))
 
 
 def _sanitize_timeline(timeline: object) -> list[dict]:
-    """Allowlist only non-PII timeline fields (no customer address/phone)."""
+    """Allowlist only timestamp and event name (exclude free-text detail)."""
     if not isinstance(timeline, list):
         return []
     sanitized: list[dict] = []
     for item in timeline:
         if not isinstance(item, dict):
             continue
-        event_name = item.get("event")
-        entry = {"at": item.get("at"), "event": event_name}
-        if event_name in _SAFE_TIMELINE_DETAIL_EVENTS and "detail" in item:
-            entry["detail"] = item["detail"]
-        sanitized.append(entry)
+        sanitized.append(
+            {
+                "at": item.get("at") if isinstance(item.get("at"), str) else None,
+                "event": item.get("event") if isinstance(item.get("event"), str) else None,
+            }
+        )
     return sanitized
 
 
@@ -71,7 +98,17 @@ def _sanitize_pincode_response(resp: httpx.Response) -> str:
         return json.dumps({"non_json_status": resp.status_code})
     if not isinstance(data, dict):
         return json.dumps({"unexpected_type": type(data).__name__})
-    sanitized = {k: data[k] for k in _SAFE_PINCODE_FIELDS if k in data}
+
+    sanitized: dict[str, object] = {}
+    for key in _SAFE_PINCODE_FIELDS:
+        val = data.get(key)
+        if isinstance(val, (str, bool, int, float)):
+            sanitized[key] = val
+
+    safe_err = _extract_safe_error_code(data)
+    if safe_err is not None:
+        sanitized["error"] = safe_err
+
     return json.dumps(sanitized, separators=(",", ":"))
 
 
