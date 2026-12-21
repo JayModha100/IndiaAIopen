@@ -1054,7 +1054,7 @@ async def handle_customer_message(
     conversation.language = detected_lang
     session.commit()
 
-    # Fast-Path 1 (checked BEFORE human_takeover and abuse): STOP Opt-Out -> zero outbound reply
+    # Fast-Path 1 (checked BEFORE human_takeover and abuse): STOP Opt-Out -> 1 confirmation reply, then permanent suppression
     if _is_opt_out_message(text):
         try:
             api_key = _resolve_conversation_api_key(conversation)
@@ -1062,6 +1062,17 @@ async def handle_customer_message(
         except MissingEvalCredentialError:
             api_key = None
             has_credential = False
+
+        stop_confirm_text = _msg(
+            detected_lang,
+            {
+                "en": "You have been opted out. We will not send you any further messages.",
+                "hinglish": "Aapko opt-out kar diya gaya hai. Ab aapko koi aur message nahi bheja jayega.",
+                "hi": "आपको ऑप्ट-आउट कर दिया गया है। अब आपको आगे कोई संदेश नहीं भेजा जाएगा।",
+                "ta": "நீங்கள் விலக்கப்பட்டுள்ளீர்கள். இனி உங்களுக்கு எந்த செய்தியும் அனுப்பப்படாது.",
+            },
+        )
+        replies = _save_agent_reply(session, conversation, detected_lang, stop_confirm_text)
 
         now_utc = datetime.now(timezone.utc)
         # Persist local opt-out and clear eval_tms_api_key immediately upon closure
@@ -1123,7 +1134,7 @@ async def handle_customer_message(
                 metadata={"action": "opt_out"},
             )
 
-        return []
+        return replies
 
     if conversation.human_takeover:
         return []

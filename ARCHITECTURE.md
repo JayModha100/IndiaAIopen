@@ -48,7 +48,7 @@ flowchart LR
 - **Turn Ordering:**
   1. Opt-out / `PhoneOptOut` gate (blocks replies permanently).
   2. Persist + redact message (`add_message`) + detect language (`en`, `hinglish`, `hi`, `ta`; neutral replies preserve conversation language).
-  3. **STOP opt-out** (checked before takeover and abuse): records durable `PhoneOptOut`, clears `eval_tms_api_key`, fires `mark_opt_out`, sends **zero** outbound replies.
+  3. **STOP opt-out** (checked before takeover and abuse): saves **one** opt-out confirmation reply, records durable `PhoneOptOut`, clears `eval_tms_api_key`, fires `mark_opt_out`, and suppresses all subsequent messages (`[]`).
   4. `human_takeover` check: pauses automation cleanly while preserving messages.
   5. **Abuse fast-path** (`close_politely` without TMS write-back), **strict whole-message confirmation** (re-validating IST dates at confirmation time; handling partial corrections or repeat `"yes"` safely), **deterministic address/pincode flow** (`extract_address_fields` across 4 scripts + `check_pincode` verification), **no-promise guardrail** (blocks refund/discount/free-delivery promises), and **unambiguous deterministic reattempt/prepaid/RTO parsing**.
   6. **Gemini Free-Text Fallback (`GeminiLLMClient`):** Only invoked if `is_safe_for_llm()` returns `True` (fail-closed on address-gathering states, street/house cues, or 5–6 digit numbers). Calls `https://generativelanguage.googleapis.com/v1beta/models/{LLM_MODEL}:generateContent` with `x-goog-api-key` header, `asyncio.timeout(10.0)` overall budget, `429`/`5xx` retries, and safe `None` fallback to templates. Records a PII-free `llm_used` timeline event whenever Gemini classifies a turn.

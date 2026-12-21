@@ -258,7 +258,10 @@ def test_ops_reply_and_reminder_return_409_when_opted_out(tmp_path, monkeypatch)
             stop_resp = client.post(f"/api/chat/{conv.id}/messages", json={"text": "STOP"})
             assert stop_resp.status_code == 200
             assert stop_resp.json()["opted_out"] is True
-            assert stop_resp.json()["messages"] == []
+            assert len(stop_resp.json()["messages"]) == 1
+            follow_resp = client.post(f"/api/chat/{conv.id}/messages", json={"text": "hello?"})
+            assert follow_resp.status_code == 200
+            assert follow_resp.json()["messages"] == []
 
             # Both manual ops reply AND manual reminder MUST return 409
             r_reply = client.post(

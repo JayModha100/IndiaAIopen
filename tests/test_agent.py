@@ -331,18 +331,19 @@ def test_stop_before_abuse_and_abuse_with_stop_wasting_time(tmp_path: Path) -> N
                 assert s.get(Shipment, "AB1").status == "closed_abusive"
                 assert posts == []
 
-                # 2) Standalone "stop" with insult -> opt_out (NOT close_politely), ZERO outbound replies
+                # 2) Standalone "stop" with insult -> opt_out (NOT close_politely), 1 confirmation then silent
                 upsert_shipment_from_ndr(s, _ndr("ST1", phone="9000000032"))
                 c_st = create_conversation(s, "ST1", channel="eval", eval_tms_api_key="eval-k1")
                 r_st = await handle_customer_message(
                     s, tms, None, c_st.id, "idiots, stop!", now_ist=MONDAY_NOW
                 )
-                assert r_st == []
+                assert len(r_st) == 1
+                assert "opted out" in r_st[0].lower()
                 assert (
                     s.query(Message)
                     .filter(Message.conversation_id == c_st.id, Message.sender == "agent")
                     .count()
-                    == 0
+                    == 1
                 )
                 assert s.get(Conversation, c_st.id).eval_tms_api_key is None
                 assert s.get(Shipment, "ST1").status == "opted_out"
@@ -353,7 +354,7 @@ def test_stop_before_abuse_and_abuse_with_stop_wasting_time(tmp_path: Path) -> N
                 )
                 assert r_after == []
 
-                # 2b) STOP during human_takeover=True still suppresses phone & calls TMS with 0 replies
+                # 2b) STOP during human_takeover=True confirms once, suppresses phone & calls TMS
                 upsert_shipment_from_ndr(
                     s,
                     _ndr("ST_TAKEOVER", phone="9000000034"),
@@ -367,15 +368,21 @@ def test_stop_before_abuse_and_abuse_with_stop_wasting_time(tmp_path: Path) -> N
                 r_to = await handle_customer_message(
                     s, tms, None, c_to.id, "STOP", now_ist=MONDAY_NOW
                 )
-                assert r_to == []
+                assert len(r_to) == 1
                 assert is_phone_opted_out(
                     s, "9000000034", tenant_api_key="eval-takeover"
                 ) is True
                 assert s.get(Conversation, c_to.id).opted_out is True
                 assert s.get(Conversation, c_to.id).eval_tms_api_key is None
                 assert any(p[0] == "/v1/shipments/ST_TAKEOVER/opt-out" for p in posts)
+                assert (
+                    await handle_customer_message(
+                        s, tms, None, c_to.id, "Any update?", now_ist=MONDAY_NOW
+                    )
+                    == []
+                )
 
-        # 3) TMS opt-out failure still blocks locally, returns [], clears eval key, and retries TMS call
+        # 3) TMS opt-out failure still blocks locally, confirms once, clears eval key, and retries TMS call
         fail_posts: list[tuple[str, dict]] = []
         async with _mock_tms(SessionFactory, post_log=fail_posts, fail_opt_out=True) as tms_fail:
             with SessionFactory() as s:
@@ -388,12 +395,12 @@ def test_stop_before_abuse_and_abuse_with_stop_wasting_time(tmp_path: Path) -> N
                 r_fail_stop = await handle_customer_message(
                     s, tms_fail, None, c_st2.id, "STOP", now_ist=MONDAY_NOW
                 )
-                assert r_fail_stop == []
+                assert len(r_fail_stop) == 1
                 assert (
                     s.query(Message)
                     .filter(Message.conversation_id == c_st2.id, Message.sender == "agent")
                     .count()
-                    == 0
+                    == 1
                 )
                 assert is_phone_opted_out(
                     s, "9000000033", tenant_api_key="eval-fail-key"

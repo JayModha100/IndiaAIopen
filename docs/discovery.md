@@ -45,7 +45,7 @@ In the current manual workflow, NDR desk agents work from spreadsheets and place
   - *No reply:* Send 1 reminder, then hand off to Ops.
   - *Refusal:* Politely confirm; if the customer confirms they refuse or never ordered, write RTO to the TMS.
   - *Abuse:* Polite close, offer Ops contact, and perform no TMS write-back.
-  - *Opt-out (`STOP`):* STOP → immediately call the opt-out endpoint, suppress all further outbound messages, and send no confirmation.
+  - *Opt-out (`STOP`):* STOP → immediately call the opt-out endpoint, send one opt-out confirmation message, and suppress all further outbound messages.
 - **Ops Console & Auditability:** Per-shipment timeline, status filters, live chat view, human takeover, and pilot metrics dashboard.
 - **Privacy, Compliance & Eval Hooks:** Strict PII masking (zero phone numbers or addresses sent to the LLM or logs), hard blocks against refund/discount promises, and `/api/eval/*` hooks gated by `ENABLE_EVAL_HOOKS` (default `false`).
 

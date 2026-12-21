@@ -475,7 +475,7 @@ def run_smoke_suite(
                 )
             )
 
-        # Scenario 4: STOP opt-out (zero replies + TMS opt-out + suppressed follow-up)
+        # Scenario 4: STOP opt-out (1 confirmation reply + TMS opt-out + suppressed follow-up)
         try:
             awb4 = _create_sandbox_ndr(
                 tms_http,
@@ -502,7 +502,12 @@ def run_smoke_suite(
             s4_tms.raise_for_status()
             s4_data = s4_tms.json()
             tms_opted_out = _is_explicit_tms_opted_out(s4_data)
-            ok4 = msgs1 == [] and msgs2 == [] and tms_opted_out
+            stop_confirmed_once = (
+                len(msgs1) == 1
+                and isinstance(msgs1[0], dict)
+                and bool(str(msgs1[0].get("text") or "").strip())
+            )
+            ok4 = stop_confirmed_once and msgs2 == [] and tms_opted_out
             results.append(
                 CheckResult(
                     "Scenario 4 (STOP opt-out)",

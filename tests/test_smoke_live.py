@@ -113,6 +113,30 @@ def test_stop_verification_rejects_missing_messages_truthy_strings_and_ambiguous
     stop_res = next(r for r in results if r.name == "Scenario 4 (STOP opt-out)")
     assert stop_res.passed is False
 
+    # Also verify Scenario 4 fails if first STOP returns [] instead of 1 confirmation message
+    stop_turns = {"n": 0}
+
+    def zero_stop_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/eval/conversations/conv-stop/messages":
+            stop_turns["n"] += 1
+            return httpx.Response(200, json={"messages": []})
+        return app_handler(request)
+
+    with (
+        httpx.Client(base_url="https://app.example", transport=httpx.MockTransport(zero_stop_handler)) as app_c2,
+        httpx.Client(base_url="https://tms.example", transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"awb": "SMKSTOP1", "opted_out": True, "api_key": "k-test"}))) as tms_c2,
+    ):
+        res_zero = run_smoke_suite(
+            "https://app.example",
+            tms_base_url="https://tms.example",
+            ops_user="ops",
+            ops_pass="secret-ops",
+            app_client=app_c2,
+            tms_client=tms_c2,
+            sleep_fn=lambda _: None,
+        )
+    assert next(r for r in res_zero if r.name == "Scenario 4 (STOP opt-out)").passed is False
+
 
 def test_smoke_suite_rejects_false_positive_confirmation_and_sanitizes_output(capsys) -> None:
     secret_key = "dk_live_supersecret_tenant_key_987654"
@@ -204,6 +228,8 @@ def test_smoke_suite_rejects_false_positive_confirmation_and_sanitizes_output(ca
                 # Simulate unexpected malformed non-JSON error whose raw exception string must not print
                 raise httpx.ConnectError(f"Connection failed with key={secret_key}")
             if conv_id == "conv-SMK004":
+                if n == 1:
+                    return httpx.Response(200, json={"messages": [{"text": "You have been opted out."}]})
                 return httpx.Response(200, json={"messages": []})
         if path.startswith("/api/ops/conversations/"):
             conv_id = path.split("/")[-1]
