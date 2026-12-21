@@ -149,4 +149,4 @@ Exercises `/health`, `/chat`, `/` auth gate, English reattempt + duplicate `"yes
 - **No production courier outcome proof:** Delivery completion rates (`31% → <24%` RTO target) can only be verified against live courier attempts, not the TMS sandbox.
 - **Render free tier & Neon cold starts:** Free-tier web services sleep after inactivity, so initial webhook or eval requests after idle periods incur cold-start latency.
 - **Single configured default tenant for poller/webhooks/chat:** Scheduled polling, webhooks, and public demo creation use the single `TMS_API_KEY` env var (whereas `/api/eval/*` accepts per-request `tms_api_key`).
-- **Offline tests & deferred Docker/live verification:** Offline unit/API tests run with mocked TMS/Gemini transports; Docker image build/run on Render and live Render + Neon + Gemini smoke verification are scheduled for Step 6B.
+- **Offline tests & live Render/Neon verification:** Offline unit/API tests run with mocked TMS/Gemini transports and Docker image build/startup has been verified locally; live Render + Neon + Gemini end-to-end verification is scheduled for Step 6B.
