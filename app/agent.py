@@ -34,6 +34,21 @@ logger = logging.getLogger(__name__)
 
 VALID_LANGUAGES: frozenset[str] = frozenset({"en", "hinglish", "hi", "ta"})
 
+
+class MissingEvalCredentialError(ValueError):
+    """Raised when an eval conversation has no active per-conversation TMS API key."""
+
+
+def _resolve_conversation_api_key(conversation: Conversation) -> str | None:
+    """Resolve TMS API key without ever falling back to settings for eval conversations."""
+    if conversation.channel == "eval":
+        if not conversation.eval_tms_api_key:
+            raise MissingEvalCredentialError(
+                f"Eval conversation {conversation.id} has no active eval_tms_api_key."
+            )
+        return conversation.eval_tms_api_key
+    return conversation.eval_tms_api_key or settings.tms_api_key or None
+
 _TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _HINGLISH_CUE_RE = re.compile(
@@ -593,7 +608,6 @@ async def _execute_confirmed_action(
     now_ist: datetime,
 ) -> list[str]:
     action_name = pending_action.get("action")
-    api_key = conversation.eval_tms_api_key or settings.tms_api_key or None
 
     # Correction 7: revalidate date at confirmation time
     if action_name == "reattempt":
@@ -614,6 +628,7 @@ async def _execute_confirmed_action(
             )
 
     try:
+        api_key = _resolve_conversation_api_key(conversation)
         if action_name == "reattempt":
             await tms_client.schedule_reattempt(
                 shipment.awb,
@@ -788,7 +803,6 @@ async def _handle_address_flow(
         else None
     )
     merged = merge_address_fields(base_pending, parsed)
-    api_key = conversation.eval_tms_api_key or settings.tms_api_key or None
 
     # 1) Invalid 5-digit pincode candidate -> keep line1/landmark in draft & reject
     if parsed.invalid_pincode is not None:
@@ -831,6 +845,7 @@ async def _handle_address_flow(
     pincode_verified = bool(existing_draft and existing_draft.get("pincode_verified"))
     if merged.pincode and (parsed.pincode is not None or not pincode_verified):
         try:
+            api_key = _resolve_conversation_api_key(conversation)
             pin_info = await tms_client.check_pincode(merged.pincode, api_key=api_key)
         except (TMSClientError, ValueError) as exc:
             logger.warning("Pincode check failed for %s: %s", shipment.awb, type(exc).__name__)
@@ -1013,7 +1028,7 @@ async def handle_customer_message(
     ist_now = _now_ist(now_ist)
     tenant_fp = conversation.tenant_fingerprint or shipment.tenant_fingerprint
 
-    # Guard 1: Opt-out or human takeover
+    # Guard 1: Already opted out -> send nothing more
     if (
         conversation.opted_out
         or shipment.status == "opted_out"
@@ -1023,18 +1038,7 @@ async def handle_customer_message(
     ):
         return []
 
-    if conversation.human_takeover:
-        add_message(session, conversation_id, "customer", text)
-        append_timeline_event(
-            session,
-            awb=shipment.awb,
-            event_type="customer_replied",
-            summary="Customer replied during human takeover",
-            conversation_id=conversation.id,
-        )
-        return []
-
-    # Guard 2: Persist & redact customer message, detect language
+    # Guard 2: Persist & redact customer message, detect language (before takeover so STOP works!)
     customer_msg = add_message(session, conversation_id, "customer", text)
     append_timeline_event(
         session,
@@ -1048,11 +1052,17 @@ async def handle_customer_message(
     conversation.language = detected_lang
     session.commit()
 
-    # Fast-Path 1 (checked BEFORE abuse per Correction 2): STOP Opt-Out
+    # Fast-Path 1 (checked BEFORE human_takeover and abuse): STOP Opt-Out -> zero outbound reply
     if _is_opt_out_message(text):
-        api_key = conversation.eval_tms_api_key or settings.tms_api_key or None
+        try:
+            api_key = _resolve_conversation_api_key(conversation)
+            has_credential = True
+        except MissingEvalCredentialError:
+            api_key = None
+            has_credential = False
+
         now_utc = datetime.now(timezone.utc)
-        # Persist local opt-out immediately so further messages are blocked even if TMS fails
+        # Persist local opt-out and clear eval_tms_api_key immediately upon closure
         record_phone_opt_out(
             session,
             shipment.customer_phone,
@@ -1063,6 +1073,7 @@ async def handle_customer_message(
         conversation.opted_out = True
         conversation.state = "opted_out"
         conversation.resolved_at = now_utc
+        conversation.eval_tms_api_key = None
         _save_pending_action(conversation, None)
         shipment.status = "opted_out"
         shipment.outcome_action = "opt_out"
@@ -1076,23 +1087,22 @@ async def handle_customer_message(
             conversation_id=conversation.id,
         )
 
-        # Call TMS opt-out (retry once on failure if TMSClientError)
+        # Call TMS opt-out (retry once on failure if credential is available)
         opt_out_succeeded = False
-        for _attempt in range(2):
-            try:
-                await tms_client.mark_opt_out(
-                    shipment.awb, api_key=api_key, ndr_id=shipment.ndr_id
-                )
-                opt_out_succeeded = True
-                break
-            except (TMSClientError, ValueError, Exception) as exc:
-                logger.warning(
-                    "TMS opt-out failed for AWB %s: %s", shipment.awb, type(exc).__name__
-                )
+        if has_credential:
+            for _attempt in range(2):
+                try:
+                    await tms_client.mark_opt_out(
+                        shipment.awb, api_key=api_key, ndr_id=shipment.ndr_id
+                    )
+                    opt_out_succeeded = True
+                    break
+                except (TMSClientError, ValueError, Exception) as exc:
+                    logger.warning(
+                        "TMS opt-out failed for AWB %s: %s", shipment.awb, type(exc).__name__
+                    )
 
         if opt_out_succeeded:
-            conversation.eval_tms_api_key = None
-            session.commit()
             append_timeline_event(
                 session,
                 awb=shipment.awb,
@@ -1111,26 +1121,10 @@ async def handle_customer_message(
                 metadata={"action": "opt_out"},
             )
 
-        confirm_opt_out = _msg(
-            detected_lang,
-            {
-                "en": "You have been opted out and will not receive further messages about this shipment.",
-                "hinglish": "Aapko opt-out kar diya gaya hai; ab is order ke baare mein koi message nahi aayega.",
-                "hi": "आपको ऑप्ट-आउट कर दिया गया है; अब इस ऑर्डर से जुड़े कोई संदेश नहीं भेजे जाएंगे।",
-                "ta": "நீங்கள் விருப்ப விலகல் (opt-out) செய்யப்பட்டுள்ளீர்கள்; இனி இந்த ஆர்டர் குறித்து செய்திகள் வராது.",
-            },
-        )
-        # Store the single confirmation reply directly (subsequent turns hit Guard 1)
-        safe_reply = enforce_no_promise_reply(confirm_opt_out, detected_lang)
-        opt_reply_msg = Message(
-            conversation_id=conversation.id,
-            sender="agent",
-            text=safe_reply,
-            redacted_text=safe_reply,
-        )
-        session.add(opt_reply_msg)
-        session.commit()
-        return [safe_reply]
+        return []
+
+    if conversation.human_takeover:
+        return []
 
     # Fast-Path 2: Abuse (close_politely, no TMS write-back)
     if _is_abuse_message(text):
@@ -1703,7 +1697,7 @@ async def handle_customer_message(
 
 
 def trigger_no_reply_reminder(session: Session, conversation_id: str) -> list[str]:
-    """Send 1 polite reminder if not sent yet; otherwise escalate to Ops."""
+    """Send 1 polite reminder if eligible; suppress on takeover, opt-out, or closed states."""
     conversation = session.get(Conversation, conversation_id)
     if conversation is None:
         raise ValueError(f"Conversation {conversation_id} not found.")
@@ -1711,7 +1705,16 @@ def trigger_no_reply_reminder(session: Session, conversation_id: str) -> list[st
     if shipment is None:
         raise ValueError(f"Shipment {conversation.awb} not found.")
 
-    if conversation.opted_out or conversation.state in CLOSED_CONVERSATION_STATES:
+    tenant_fp = conversation.tenant_fingerprint or shipment.tenant_fingerprint
+    if (
+        conversation.human_takeover
+        or conversation.opted_out
+        or shipment.status == "opted_out"
+        or is_phone_opted_out(
+            session, shipment.customer_phone, tenant_fingerprint=tenant_fp
+        )
+        or conversation.state in CLOSED_CONVERSATION_STATES
+    ):
         return []
 
     lang = normalize_language(conversation.language)

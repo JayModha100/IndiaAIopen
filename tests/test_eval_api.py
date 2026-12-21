@@ -201,7 +201,7 @@ def test_eval_start_fetches_only_awb_and_runs_end_to_end_flows(tmp_path: Path) -
             assert len(addr_posts) == 1
             assert addr_posts[0]["pincode"] == "400021"
 
-            # 3) 1-turn STOP opt-out
+            # 3) 1-turn STOP opt-out: zero outbound reply, TMS opt-out called, eval key cleared
             s3 = client.post(
                 "/api/eval/conversations",
                 json={"awb": "AWB_STOP", "tms_api_key": "eval-key-3"},
@@ -212,7 +212,7 @@ def test_eval_start_fetches_only_awb_and_runs_end_to_end_flows(tmp_path: Path) -
                 json={"text": "STOP"},
             )
             assert r3.status_code == 200
-            assert len(r3.json()["messages"]) == 1
+            assert r3.json() == {"messages": []}
             assert any(
                 m == "POST" and u.endswith("/AWB_STOP/opt-out") for m, u, _ in requests_seen
             )

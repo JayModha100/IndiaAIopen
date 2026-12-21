@@ -1,6 +1,7 @@
 """Offline unit tests for app/agent.py across all 9 actions, 4 languages, and guardrails."""
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime
 import json
 from pathlib import Path
@@ -15,13 +16,15 @@ from app.agent import (
     handle_customer_message,
     trigger_no_reply_reminder,
 )
+from app.config import settings
 from app.db import create_db_engine, create_session_factory, init_db
 from app.llm_client import GeminiLLMClient
-from app.models import Conversation, Shipment
+from app.models import Conversation, Message, Shipment
 from app.state_store import (
     create_conversation,
     get_shipment_timeline,
     is_phone_opted_out,
+    record_phone_opt_out,
     upsert_shipment_from_ndr,
 )
 from app.tms_client import TMSClient
@@ -328,13 +331,20 @@ def test_stop_before_abuse_and_abuse_with_stop_wasting_time(tmp_path: Path) -> N
                 assert s.get(Shipment, "AB1").status == "closed_abusive"
                 assert posts == []
 
-                # 2) Standalone "stop" with insult -> opt_out (NOT close_politely)
+                # 2) Standalone "stop" with insult -> opt_out (NOT close_politely), ZERO outbound replies
                 upsert_shipment_from_ndr(s, _ndr("ST1", phone="9000000032"))
-                c_st = create_conversation(s, "ST1")
+                c_st = create_conversation(s, "ST1", channel="eval", eval_tms_api_key="eval-k1")
                 r_st = await handle_customer_message(
                     s, tms, None, c_st.id, "idiots, stop!", now_ist=MONDAY_NOW
                 )
-                assert "opted out" in r_st[0].lower()
+                assert r_st == []
+                assert (
+                    s.query(Message)
+                    .filter(Message.conversation_id == c_st.id, Message.sender == "agent")
+                    .count()
+                    == 0
+                )
+                assert s.get(Conversation, c_st.id).eval_tms_api_key is None
                 assert s.get(Shipment, "ST1").status == "opted_out"
                 assert posts[-1][0] == "/v1/shipments/ST1/opt-out"
                 # Further messages blocked locally (return [])
@@ -343,17 +353,53 @@ def test_stop_before_abuse_and_abuse_with_stop_wasting_time(tmp_path: Path) -> N
                 )
                 assert r_after == []
 
-        # 3) TMS opt-out failure still blocks locally and retries TMS call
+                # 2b) STOP during human_takeover=True still suppresses phone & calls TMS with 0 replies
+                upsert_shipment_from_ndr(
+                    s,
+                    _ndr("ST_TAKEOVER", phone="9000000034"),
+                    tenant_api_key="eval-takeover",
+                )
+                c_to = create_conversation(
+                    s, "ST_TAKEOVER", channel="eval", eval_tms_api_key="eval-takeover"
+                )
+                c_to.human_takeover = True
+                s.commit()
+                r_to = await handle_customer_message(
+                    s, tms, None, c_to.id, "STOP", now_ist=MONDAY_NOW
+                )
+                assert r_to == []
+                assert is_phone_opted_out(
+                    s, "9000000034", tenant_api_key="eval-takeover"
+                ) is True
+                assert s.get(Conversation, c_to.id).opted_out is True
+                assert s.get(Conversation, c_to.id).eval_tms_api_key is None
+                assert any(p[0] == "/v1/shipments/ST_TAKEOVER/opt-out" for p in posts)
+
+        # 3) TMS opt-out failure still blocks locally, returns [], clears eval key, and retries TMS call
         fail_posts: list[tuple[str, dict]] = []
         async with _mock_tms(SessionFactory, post_log=fail_posts, fail_opt_out=True) as tms_fail:
             with SessionFactory() as s:
-                upsert_shipment_from_ndr(s, _ndr("ST2", phone="9000000033"))
-                c_st2 = create_conversation(s, "ST2")
-                await handle_customer_message(
+                upsert_shipment_from_ndr(
+                    s, _ndr("ST2", phone="9000000033"), tenant_api_key="eval-fail-key"
+                )
+                c_st2 = create_conversation(
+                    s, "ST2", channel="eval", eval_tms_api_key="eval-fail-key"
+                )
+                r_fail_stop = await handle_customer_message(
                     s, tms_fail, None, c_st2.id, "STOP", now_ist=MONDAY_NOW
                 )
-                assert is_phone_opted_out(s, "9000000033") is True
+                assert r_fail_stop == []
+                assert (
+                    s.query(Message)
+                    .filter(Message.conversation_id == c_st2.id, Message.sender == "agent")
+                    .count()
+                    == 0
+                )
+                assert is_phone_opted_out(
+                    s, "9000000033", tenant_api_key="eval-fail-key"
+                ) is True
                 assert s.get(Conversation, c_st2.id).opted_out is True
+                assert s.get(Conversation, c_st2.id).eval_tms_api_key is None
                 assert len(fail_posts) >= 2
                 assert (
                     await handle_customer_message(
@@ -490,6 +536,123 @@ def test_prepaid_rto_no_promise_redirect_no_reply_and_tms_failure_escalation(
                     e.event_type == "tms_writeback_failed"
                     for e in get_shipment_timeline(s, "FAIL1")
                 )
+
+    try:
+        asyncio.run(run())
+    finally:
+        eng.dispose()
+
+
+def test_reminder_suppressed_on_takeover_or_durable_opt_out_and_eval_no_fallback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    SessionFactory, eng = _setup(tmp_path)
+    tms_requests: list[tuple[str, str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        tms_requests.append(
+            (request.method, request.url.path, request.headers.get("Authorization"))
+        )
+        if request.method == "GET" and request.url.path.startswith("/v1/pincodes/"):
+            return httpx.Response(
+                200, json={"pincode": "400021", "valid": True, "serviceable": True}
+            )
+        return httpx.Response(200, json={"status": "OK"})
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    async def run() -> None:
+        monkeypatch.setattr(
+            "app.agent.settings", replace(settings, tms_api_key="global-tenant-secret")
+        )
+        tms = TMSClient(
+            base_url="https://tms.example",
+            api_key="global-tenant-secret",
+            session_factory=SessionFactory,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=no_sleep,
+            jitter_fn=lambda _: 0.0,
+        )
+        async with tms:
+            with SessionFactory() as s:
+                # 1) Reminder during human_takeover=True returns [] with no reminder/state change
+                upsert_shipment_from_ndr(s, _ndr("REM_TO", phone="9000000081"))
+                c_to = create_conversation(s, "REM_TO")
+                c_to.human_takeover = True
+                s.commit()
+                assert trigger_no_reply_reminder(s, c_to.id) == []
+                assert s.get(Conversation, c_to.id).reminder_sent is False
+                assert s.get(Conversation, c_to.id).state == "opened"
+                assert [e.event_type for e in get_shipment_timeline(s, "REM_TO")] == [
+                    "ndr_ingested",
+                    "conversation_started",
+                ]
+
+                # 2) Reminder when durable PhoneOptOut exists for that phone returns []
+                upsert_shipment_from_ndr(s, _ndr("REM_OPT", phone="9000000082"))
+                c_opt = create_conversation(s, "REM_OPT")
+                record_phone_opt_out(s, "9000000082", tenant_fingerprint="", source_awb="OLD")
+                assert trigger_no_reply_reminder(s, c_opt.id) == []
+                assert s.get(Conversation, c_opt.id).reminder_sent is False
+                assert [e.event_type for e in get_shipment_timeline(s, "REM_OPT")] == [
+                    "ndr_ingested",
+                    "conversation_started",
+                ]
+
+                # 3) Post-resolution eval conversation with cleared key NEVER falls back to global key
+                upsert_shipment_from_ndr(
+                    s, _ndr("EVAL_ISO", phone="9000000083"), tenant_api_key="eval-tenant-key"
+                )
+                c_eval = create_conversation(
+                    s, "EVAL_ISO", channel="eval", eval_tms_api_key="eval-tenant-key"
+                )
+                await handle_customer_message(
+                    s, tms, None, c_eval.id, "tomorrow morning", now_ist=MONDAY_NOW
+                )
+                await handle_customer_message(
+                    s, tms, None, c_eval.id, "Yes", now_ist=MONDAY_NOW
+                )
+                assert s.get(Conversation, c_eval.id).eval_tms_api_key is None
+                calls_before = len(tms_requests)
+
+                # Subsequent change request on cleared eval conv must NOT call TMS with global key!
+                await handle_customer_message(
+                    s, tms, None, c_eval.id, "day after tomorrow evening", now_ist=MONDAY_NOW
+                )
+                r_iso = await handle_customer_message(
+                    s, tms, None, c_eval.id, "Yes", now_ist=MONDAY_NOW
+                )
+                assert len(tms_requests) == calls_before
+                assert "not confirmed yet" in r_iso[0].lower()
+                assert s.get(Conversation, c_eval.id).state == "escalated_ops"
+                assert any(
+                    e.event_type == "tms_writeback_failed"
+                    for e in get_shipment_timeline(s, "EVAL_ISO")
+                )
+
+                # Pincode check on cleared eval conv also never falls back to global key
+                upsert_shipment_from_ndr(
+                    s,
+                    _ndr("EVAL_PIN_ISO", reason_code="ADDRESS_ISSUE", phone="9000000084"),
+                    tenant_api_key="eval-tenant-key",
+                )
+                c_pin = create_conversation(
+                    s, "EVAL_PIN_ISO", channel="eval", eval_tms_api_key="eval-tenant-key"
+                )
+                c_pin.eval_tms_api_key = None
+                s.commit()
+                calls_before_pin = len(tms_requests)
+                r_pin = await handle_customer_message(
+                    s,
+                    tms,
+                    None,
+                    c_pin.id,
+                    "Flat 302, Shanti Apartments, Sector 21, near SBI ATM, 400021",
+                    now_ist=MONDAY_NOW,
+                )
+                assert len(tms_requests) == calls_before_pin
+                assert "could not verify" in r_pin[0].lower()
 
     try:
         asyncio.run(run())
