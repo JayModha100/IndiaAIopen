@@ -708,3 +708,61 @@ def test_reminder_suppressed_on_takeover_or_durable_opt_out_and_eval_no_fallback
         asyncio.run(run())
     finally:
         eng.dispose()
+
+
+def test_llm_used_timeline_marker_only_recorded_when_llm_responds(tmp_path) -> None:
+    class _FakeLLM:
+        def __init__(self, result):
+            self.result = result
+
+        async def classify_and_extract(self, **kwargs):
+            return self.result
+
+    from app.llm_client import LLMClassification
+
+    db_url = f"sqlite:///{tmp_path / 'llm_marker.db'}"
+    eng = create_db_engine(db_url)
+    init_db(eng)
+    sf = create_session_factory(eng)
+    tms = TMSClient(
+        api_key="k1",
+        session_factory=sf,
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})),
+    )
+
+    async def run() -> None:
+        async with tms:
+            with sf() as s:
+                upsert_shipment_from_ndr(s, _ndr("LLM_MARK_1", phone="9000000091"), tenant_api_key="k1")
+                c1 = create_conversation(s, "LLM_MARK_1", language="hi")
+                fake_ok = _FakeLLM(
+                    LLMClassification(
+                        intent="redirect",
+                        language="hi",
+                        reply_text="कृपया अपनी डिलीवरी तिथि बताएं।",
+                    )
+                )
+                r1 = await handle_customer_message(
+                    s, tms, fake_ok, c1.id, "भाई मेरा पार्सल कब तक मिल सकता है?", now_ist=MONDAY_NOW
+                )
+                assert r1 == ["कृपया अपनी डिलीवरी तिथि बताएं।"]
+                tl1 = get_shipment_timeline(s, "LLM_MARK_1")
+                assert any(
+                    e.event_type == "llm_used"
+                    and json.loads(e.metadata_json or "{}").get("llm_used") is True
+                    for e in tl1
+                )
+
+                # Template fallback (LLM returns None) must NOT record llm_used
+                upsert_shipment_from_ndr(s, _ndr("LLM_MARK_2", phone="9000000092"), tenant_api_key="k1")
+                c2 = create_conversation(s, "LLM_MARK_2", language="hi")
+                await handle_customer_message(
+                    s, tms, _FakeLLM(None), c2.id, "भाई मेरा पार्सल कब तक मिल सकता है?", now_ist=MONDAY_NOW
+                )
+                tl2 = get_shipment_timeline(s, "LLM_MARK_2")
+                assert not any(e.event_type == "llm_used" for e in tl2)
+
+    try:
+        asyncio.run(run())
+    finally:
+        eng.dispose()

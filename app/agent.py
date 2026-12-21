@@ -1537,6 +1537,24 @@ async def handle_customer_message(
             conversation_context=conv_ctx,
         )
         if llm_res is not None:
+            logger.info(
+                "llm_used awb=%s intent=%s lang=%s",
+                shipment.awb,
+                llm_res.intent,
+                detected_lang,
+            )
+            append_timeline_event(
+                session,
+                awb=shipment.awb,
+                event_type="llm_used",
+                summary=f"Gemini classified free text (intent={llm_res.intent})",
+                conversation_id=conversation.id,
+                metadata={
+                    "llm_used": True,
+                    "intent": llm_res.intent,
+                    "language": detected_lang,
+                },
+            )
             reply_lang = detected_lang
             if llm_res.intent == "no_promise":
                 conversation.state = "awaiting_info"
