@@ -52,7 +52,7 @@ def _parse_retry_after_seconds(header_value: str | None) -> float:
 
 
 def _is_positive_confirmation(reply_text: str) -> bool:
-    """Require affirmative confirmation wording and reject failure/delay messages."""
+    """Require affirmative confirmation wording across all 4 languages and reject delays/failures."""
     lowered = reply_text.strip().lower()
     if not lowered:
         return False
@@ -60,6 +60,9 @@ def _is_positive_confirmation(reply_text: str) -> bool:
         "not confirmed",
         "temporary system delay",
         "not confirmed yet",
+        "confirm nahi hua",
+        "पक्का नहीं हो पाया",
+        "உறுதிப்படுத்தப்படவில்லை",
         "could not",
         "failed",
     )
@@ -67,11 +70,16 @@ def _is_positive_confirmation(reply_text: str) -> bool:
         return False
     positive_markers = (
         "confirmed!",
-        "पुष्टि हो गई",
-        "confirm ho gaya",
-        "உறுதிப்படுத்தப்பட்டது",
+        "confirm ho gaya!",
+        "पुष्टि हो गई!",
+        "உறுதி செய்யப்பட்டது!",
     )
     return any(marker in lowered for marker in positive_markers)
+
+
+def _is_explicit_tms_opted_out(shipment_data: Any) -> bool:
+    """Require explicit boolean opted_out is True (reject missing fields or truthy strings)."""
+    return isinstance(shipment_data, dict) and shipment_data.get("opted_out") is True
 
 
 def _tms_request_with_retry(
@@ -154,7 +162,9 @@ def _timed_eval_turn(
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     resp.raise_for_status()
     body = resp.json()
-    return list(body.get("messages") or []), elapsed_ms
+    if not isinstance(body, dict) or not isinstance(body.get("messages"), list):
+        raise ValueError("Eval message response missing explicit list 'messages' field")
+    return body["messages"], elapsed_ms
 
 
 def _count_timeline_events(shipment_data: dict[str, Any], keyword: str) -> int:
@@ -489,13 +499,9 @@ def run_smoke_suite(
                 headers=tms_headers,
                 sleep_fn=sleep_fn,
             )
+            s4_tms.raise_for_status()
             s4_data = s4_tms.json()
-            opt_events = _count_timeline_events(s4_data, "opt")
-            tms_opted_out = (
-                bool(s4_data.get("opted_out"))
-                or s4_data.get("status") == "opted_out"
-                or opt_events >= 1
-            )
+            tms_opted_out = _is_explicit_tms_opted_out(s4_data)
             ok4 = msgs1 == [] and msgs2 == [] and tms_opted_out
             results.append(
                 CheckResult(

@@ -3,6 +3,7 @@
 import httpx
 
 from scripts.smoke_live import (
+    _is_explicit_tms_opted_out,
     _is_positive_confirmation,
     _next_valid_non_sunday_date,
     _tms_request_with_retry,
@@ -37,13 +38,80 @@ def test_smoke_tms_retry_honors_full_90s_retry_after() -> None:
     assert sleeps == [90.0]
 
 
-def test_is_positive_confirmation_rejects_not_confirmed_failure_reply() -> None:
-    failure_reply = (
-        "Your request is not confirmed yet due to a temporary system delay. "
-        "Our operations team has been notified to complete it for you."
-    )
-    assert _is_positive_confirmation(failure_reply) is False
-    assert _is_positive_confirmation("Confirmed! Your order re-attempt is scheduled.") is True
+def test_is_positive_confirmation_covers_all_four_languages_and_rejects_failures() -> None:
+    # Exact agent confirmation phrases across en, hinglish, hi, ta
+    assert _is_positive_confirmation("Confirmed! Your order (AWB1) re-attempt is scheduled.") is True
+    assert _is_positive_confirmation("Confirm ho gaya! Aapka order (AWB1) schedule ho gaya hai.") is True
+    assert _is_positive_confirmation("पुष्टि हो गई! आपका ऑर्डर (AWB1) शेड्यूल हो गया है।") is True
+    assert _is_positive_confirmation("உறுதி செய்யப்பட்டது! உங்கள் ஆர்டர் (AWB1) பதிவு செய்யப்பட்டது.") is True
+
+    # Failure / system-delay replies across all 4 languages MUST return False
+    for failure_reply in (
+        "Your request is not confirmed yet due to a temporary system delay.",
+        "System delay ke karan aapka request abhi confirm nahi hua hai.",
+        "तकनीकी देरी के कारण आपका अनुरोध अभी पक्का नहीं हो पाया है।",
+        "தற்காலிக தாமதம் காரணமாக உங்கள் கோரிக்கை இன்னும் உறுதிப்படுத்தப்படவில்லை.",
+    ):
+        assert _is_positive_confirmation(failure_reply) is False
+
+
+def test_stop_verification_rejects_missing_messages_truthy_strings_and_ambiguous_events() -> None:
+    assert _is_explicit_tms_opted_out({"opted_out": True}) is True
+    assert _is_explicit_tms_opted_out({"opted_out": False}) is False
+    assert _is_explicit_tms_opted_out({"opted_out": "true"}) is False
+    assert _is_explicit_tms_opted_out({"opted_out": "false"}) is False
+    assert _is_explicit_tms_opted_out({"opted_out": 1}) is False
+    assert _is_explicit_tms_opted_out({"status": "opted_out", "timeline": [{"event": "opted_out"}]}) is False
+
+    # End-to-end Scenario 4 must FAIL when messages key is missing or opted_out is a truthy string
+    def tms_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sandbox/tenants":
+            return httpx.Response(200, json={"api_key": "k-test"})
+        if request.url.path == "/v1/sandbox/ndr":
+            return httpx.Response(200, json={"awb": "SMKSTOP1"})
+        if request.url.path.startswith("/v1/shipments/"):
+            return httpx.Response(
+                200,
+                json={
+                    "awb": "SMKSTOP1",
+                    "opted_out": "false",
+                    "status": "opted_out",
+                    "timeline": [{"event": "opt_out_ambiguous"}],
+                },
+            )
+        return httpx.Response(404, json={})
+
+    def app_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/health":
+            return httpx.Response(200, json={"status": "ok", "eval_hooks_enabled": True})
+        if path == "/chat":
+            return httpx.Response(200, headers={"content-type": "text/html"}, text="<html></html>")
+        if path == "/":
+            return httpx.Response(200 if "authorization" in request.headers else 401, json={})
+        if path == "/api/eval/conversations":
+            return httpx.Response(200, json={"conversation_id": "conv-stop", "messages": [{"text": "Hi"}]})
+        if path == "/api/eval/conversations/conv-stop/messages":
+            # Missing "messages" field (must NOT be accepted as [])
+            return httpx.Response(200, json={})
+        return httpx.Response(404, json={})
+
+    with (
+        httpx.Client(base_url="https://app.example", transport=httpx.MockTransport(app_handler)) as app_c,
+        httpx.Client(base_url="https://tms.example", transport=httpx.MockTransport(tms_handler)) as tms_c,
+    ):
+        results = run_smoke_suite(
+            "https://app.example",
+            tms_base_url="https://tms.example",
+            ops_user="ops",
+            ops_pass="secret-ops",
+            app_client=app_c,
+            tms_client=tms_c,
+            sleep_fn=lambda _: None,
+        )
+
+    stop_res = next(r for r in results if r.name == "Scenario 4 (STOP opt-out)")
+    assert stop_res.passed is False
 
 
 def test_smoke_suite_rejects_false_positive_confirmation_and_sanitizes_output(capsys) -> None:
