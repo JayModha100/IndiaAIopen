@@ -1,0 +1,81 @@
+"""Pure IST date, slot, and Indian pincode validators."""
+
+from datetime import datetime, timedelta
+import re
+from zoneinfo import ZoneInfo
+
+from app.config import settings
+
+VALID_SLOTS: frozenset[str] = frozenset({"morning", "afternoon", "evening"})
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_PINCODE_RE = re.compile(r"^[0-9]{6}$")
+
+
+def _get_ist_tz() -> ZoneInfo:
+    """Return the configured application timezone (Asia/Kolkata by default)."""
+    return ZoneInfo(settings.app_timezone)
+
+
+def _to_ist(now_ist: datetime | None = None) -> datetime:
+    """Normalize an optional datetime to the configured IST timezone."""
+    tz = _get_ist_tz()
+    if now_ist is None:
+        return datetime.now(tz)
+    if now_ist.tzinfo is None:
+        return now_ist.replace(tzinfo=tz)
+    return now_ist.astimezone(tz)
+
+
+def get_valid_reattempt_dates(now_ist: datetime | None = None) -> list[str]:
+    """Return valid YYYY-MM-DD dates from IST today through +3 days, excluding Sundays."""
+    today_ist = _to_ist(now_ist).date()
+    valid_dates: list[str] = []
+    for offset in range(4):
+        candidate = today_ist + timedelta(days=offset)
+        if candidate.weekday() != 6:  # 6 == Sunday
+            valid_dates.append(candidate.isoformat())
+    return valid_dates
+
+
+def validate_reattempt(
+    date_str: str,
+    slot: str,
+    now_ist: datetime | None = None,
+) -> None:
+    """Validate re-attempt date (IST today..+3 days, non-Sunday) and slot."""
+    if not isinstance(date_str, str) or not _DATE_RE.fullmatch(date_str.strip()):
+        raise ValueError("Re-attempt date must be in YYYY-MM-DD format.")
+
+    clean_date = date_str.strip()
+    try:
+        parsed_date = datetime.strptime(clean_date, "%Y-%m-%d").date()
+    except ValueError as exc:
+        raise ValueError(f"Invalid calendar date: {clean_date}") from exc
+
+    today_ist = _to_ist(now_ist).date()
+    max_date = today_ist + timedelta(days=3)
+
+    if parsed_date < today_ist:
+        raise ValueError(
+            f"Re-attempt date {clean_date} cannot be before IST today ({today_ist.isoformat()})."
+        )
+    if parsed_date > max_date:
+        raise ValueError(
+            f"Re-attempt date {clean_date} cannot be more than 3 days after IST today ({max_date.isoformat()})."
+        )
+    if parsed_date.weekday() == 6:
+        raise ValueError(f"Re-attempt date {clean_date} cannot be a Sunday.")
+
+    if not isinstance(slot, str) or slot not in VALID_SLOTS:
+        allowed = ", ".join(sorted(VALID_SLOTS))
+        raise ValueError(f"Invalid slot {slot!r}. Must be one of: {allowed}.")
+
+
+def validate_pincode(pincode: str) -> str:
+    """Strip whitespace and validate a 6-digit Indian pincode."""
+    if not isinstance(pincode, str):
+        raise ValueError("Pincode must be a 6-digit string.")
+    cleaned = pincode.strip()
+    if not _PINCODE_RE.fullmatch(cleaned):
+        raise ValueError("Pincode must be exactly 6 digits.")
+    return cleaned

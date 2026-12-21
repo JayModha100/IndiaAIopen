@@ -1,0 +1,641 @@
+"""Resilient async TMS client with priority rate limiting, backoff, and ledgered writes."""
+
+import asyncio
+from collections import deque
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+import heapq
+import itertools
+import json
+import logging
+import random
+import time
+from typing import Any
+
+import httpx
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.config import settings
+from app.db import SessionLocal
+from app.ledger import (
+    compute_api_key_fingerprint,
+    get_or_create_intent,
+    mark_ambiguous,
+    mark_attempt,
+    mark_failed_permanent,
+    mark_succeeded,
+)
+from app.validators import validate_pincode, validate_reattempt
+
+logger = logging.getLogger(__name__)
+
+PRIORITY_HIGH = 0
+PRIORITY_LOW = 1
+
+
+class TMSClientError(Exception):
+    """Base exception for TMS client errors."""
+
+
+class TMSPermanentError(TMSClientError):
+    """Raised when TMS rejects a request with a non-retryable 4xx error."""
+
+    def __init__(self, status_code: int, message: str, body: Any = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.body = body
+
+
+class TMSAmbiguousWriteError(TMSClientError):
+    """Raised when a write exhausts retries without a confirmed outcome."""
+
+    def __init__(self, idempotency_key: str, message: str) -> None:
+        super().__init__(message)
+        self.idempotency_key = idempotency_key
+
+
+class _KeyRateLimiter:
+    """Sliding-window rate limiter with strict HIGH-before-LOW priority ordering."""
+
+    def __init__(
+        self,
+        max_requests: int,
+        window_seconds: float,
+        clock_fn: Callable[[], float],
+        sleep_fn: Callable[[float], Awaitable[None]],
+    ) -> None:
+        self._max_requests = max_requests
+        self._window_seconds = window_seconds
+        self._clock_fn = clock_fn
+        self._sleep_fn = sleep_fn
+        self._timestamps: deque[float] = deque()
+        self._waiters: list[tuple[int, int, asyncio.Event]] = []
+        self._seq = itertools.count()
+        self._state_lock = asyncio.Lock()
+        self._sleeper_seq: int | None = None
+
+    def _prune_locked(self, now: float) -> None:
+        cutoff = now - self._window_seconds
+        while self._timestamps and self._timestamps[0] <= cutoff:
+            self._timestamps.popleft()
+
+    def _wake_head_locked(self) -> None:
+        if self._waiters:
+            self._waiters[0][2].set()
+
+    async def acquire(self, priority: int) -> None:
+        """Acquire a rate-limiter slot, prioritizing HIGH (0) over LOW (1)."""
+        my_seq = next(self._seq)
+        my_event = asyncio.Event()
+
+        async with self._state_lock:
+            heapq.heappush(self._waiters, (priority, my_seq, my_event))
+
+        try:
+            while True:
+                wait_for: float | None = None
+                async with self._state_lock:
+                    now = self._clock_fn()
+                    self._prune_locked(now)
+                    head_priority, head_seq, _ = self._waiters[0]
+                    is_head = head_seq == my_seq
+
+                    if is_head and len(self._timestamps) < self._max_requests:
+                        heapq.heappop(self._waiters)
+                        self._timestamps.append(now)
+                        self._wake_head_locked()
+                        return
+
+                    if is_head and self._sleeper_seq is None:
+                        oldest = self._timestamps[0]
+                        wait_for = max(0.0, (oldest + self._window_seconds) - now)
+                        self._sleeper_seq = my_seq
+                    else:
+                        if self._sleeper_seq is None:
+                            self._wake_head_locked()
+                        my_event.clear()
+
+                if wait_for is not None:
+                    await self._sleep_fn(wait_for)
+                    async with self._state_lock:
+                        if self._sleeper_seq == my_seq:
+                            self._sleeper_seq = None
+                        self._wake_head_locked()
+                else:
+                    await my_event.wait()
+        except BaseException:
+            async with self._state_lock:
+                self._waiters = [w for w in self._waiters if w[1] != my_seq]
+                heapq.heapify(self._waiters)
+                if self._sleeper_seq == my_seq:
+                    self._sleeper_seq = None
+                self._wake_head_locked()
+            raise
+
+
+class PriorityRateLimiter:
+    """Maintains an isolated priority rate limiter per API key fingerprint."""
+
+    def __init__(
+        self,
+        max_requests: int = 30,
+        window_seconds: float = 60.0,
+        clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self._max_requests = max_requests
+        self._window_seconds = window_seconds
+        self._clock_fn = clock_fn
+        self._sleep_fn = sleep_fn
+        self._buckets: dict[str, _KeyRateLimiter] = {}
+
+    async def acquire(self, api_key: str, priority: int) -> None:
+        bucket_key = compute_api_key_fingerprint(api_key)
+        bucket = self._buckets.get(bucket_key)
+        if bucket is None:
+            bucket = _KeyRateLimiter(
+                max_requests=self._max_requests,
+                window_seconds=self._window_seconds,
+                clock_fn=self._clock_fn,
+                sleep_fn=self._sleep_fn,
+            )
+            self._buckets[bucket_key] = bucket
+        await bucket.acquire(priority)
+
+
+def _safe_parse_json(response: httpx.Response) -> Any:
+    try:
+        return response.json()
+    except ValueError:
+        return {"raw_text": response.text}
+
+
+def _parse_retry_after(header_value: str | None, max_wait: float | None) -> float:
+    if not header_value:
+        wait = 1.0
+    else:
+        try:
+            wait = max(0.0, float(header_value.strip()))
+        except ValueError:
+            wait = 1.0
+    if max_wait is not None:
+        wait = min(wait, max_wait)
+    return wait
+
+
+class TMSClient:
+    """Resilient async client for the Dellivery TMS API."""
+
+    def __init__(
+        self,
+        base_url: str | None = None,
+        api_key: str | None = None,
+        session_factory: sessionmaker[Session] = SessionLocal,
+        transport: httpx.AsyncBaseTransport | None = None,
+        rate_limit_rpm: int = 30,
+        rate_window_seconds: float = 60.0,
+        max_retries: int = 4,
+        base_backoff_seconds: float = 0.5,
+        max_retry_after_seconds: float | None = 60.0,
+        timeout_seconds: float = 15.0,
+        sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        jitter_fn: Callable[[float], float] | None = None,
+    ) -> None:
+        self._base_url = (base_url or settings.tms_base_url).rstrip("/")
+        self._default_api_key = settings.tms_api_key if api_key is None else api_key
+        self._session_factory = session_factory
+        self._max_retries = max_retries
+        self._base_backoff_seconds = base_backoff_seconds
+        self._max_retry_after_seconds = max_retry_after_seconds
+        self._sleep_fn = sleep_fn
+        self._jitter_fn = jitter_fn or (lambda cap: random.uniform(0.0, cap * 0.25))
+        self._rate_limiter = PriorityRateLimiter(
+            max_requests=rate_limit_rpm,
+            window_seconds=rate_window_seconds,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+        )
+        self._write_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._client = httpx.AsyncClient(
+            base_url=self._base_url,
+            timeout=timeout_seconds,
+            transport=transport,
+        )
+
+    async def __aenter__(self) -> "TMSClient":
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Close the underlying HTTPX async client."""
+        await self._client.aclose()
+
+    def _resolve_api_key(self, api_key: str | None) -> str:
+        resolved = self._default_api_key if api_key is None else api_key
+        if not resolved:
+            raise ValueError("TMS API key is required.")
+        return resolved
+
+    def _get_write_lock(self, api_key: str, awb: str) -> asyncio.Lock:
+        lock_key = (compute_api_key_fingerprint(api_key), awb)
+        lock = self._write_locks.get(lock_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._write_locks[lock_key] = lock
+        return lock
+
+    async def _request_with_retry(
+        self,
+        method: str,
+        path: str,
+        *,
+        api_key: str | None,
+        priority: int,
+        params: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+        on_attempt: Callable[[], None] | None = None,
+    ) -> httpx.Response:
+        headers: dict[str, str] = {}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        if extra_headers:
+            headers.update(extra_headers)
+
+        rate_key = api_key or "__anonymous__"
+        last_error_msg = "Unknown TMS transport error"
+
+        for attempt in range(self._max_retries + 1):
+            await self._rate_limiter.acquire(rate_key, priority)
+            if on_attempt is not None:
+                on_attempt()
+
+            try:
+                response = await self._client.request(
+                    method,
+                    path,
+                    params=params,
+                    json=json_body,
+                    headers=headers,
+                )
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_error_msg = f"{type(exc).__name__}: {exc}"
+                logger.warning(
+                    "TMS %s %s transport error on attempt %d/%d: %s",
+                    method,
+                    path,
+                    attempt + 1,
+                    self._max_retries + 1,
+                    type(exc).__name__,
+                )
+                if attempt >= self._max_retries:
+                    raise TMSClientError(last_error_msg) from exc
+                delay = self._base_backoff_seconds * (2**attempt)
+                delay += self._jitter_fn(delay)
+                await self._sleep_fn(delay)
+                continue
+
+            if response.status_code == 429:
+                wait = _parse_retry_after(
+                    response.headers.get("Retry-After"),
+                    self._max_retry_after_seconds,
+                )
+                last_error_msg = f"HTTP 429 Rate Limited (Retry-After={wait}s)"
+                logger.warning(
+                    "TMS %s %s rate limited (429) on attempt %d/%d; sleeping %.2fs",
+                    method,
+                    path,
+                    attempt + 1,
+                    self._max_retries + 1,
+                    wait,
+                )
+                if attempt >= self._max_retries:
+                    raise TMSClientError(last_error_msg)
+                await self._sleep_fn(wait)
+                continue
+
+            if response.status_code >= 500:
+                last_error_msg = f"HTTP {response.status_code}"
+                logger.warning(
+                    "TMS %s %s server error (%d) on attempt %d/%d",
+                    method,
+                    path,
+                    response.status_code,
+                    attempt + 1,
+                    self._max_retries + 1,
+                )
+                if attempt >= self._max_retries:
+                    raise TMSClientError(last_error_msg)
+                delay = self._base_backoff_seconds * (2**attempt)
+                delay += self._jitter_fn(delay)
+                await self._sleep_fn(delay)
+                continue
+
+            if 400 <= response.status_code < 500:
+                body = _safe_parse_json(response)
+                raise TMSPermanentError(
+                    status_code=response.status_code,
+                    message=f"TMS {method} {path} rejected with HTTP {response.status_code}",
+                    body=body,
+                )
+
+            return response
+
+        raise TMSClientError(last_error_msg)
+
+    async def _execute_ledgered_write(
+        self,
+        *,
+        awb: str,
+        intent_type: str,
+        path: str,
+        payload: dict[str, Any],
+        api_key: str | None = None,
+        ndr_id: str | None = None,
+    ) -> dict[str, Any]:
+        resolved_key = self._resolve_api_key(api_key)
+        lock = self._get_write_lock(resolved_key, awb)
+
+        async with lock:
+            with self._session_factory() as session:
+                entry, _created = get_or_create_intent(
+                    session,
+                    awb=awb,
+                    intent_type=intent_type,
+                    payload=payload,
+                    api_key=resolved_key,
+                    ndr_id=ndr_id,
+                )
+
+                if entry.status == "succeeded":
+                    if entry.response_body_json:
+                        return json.loads(entry.response_body_json)
+                    return {}
+
+                if entry.status == "superseded":
+                    raise TMSClientError(
+                        f"Ledger entry {entry.idempotency_key} is superseded and cannot be sent."
+                    )
+
+                body_to_send = json.loads(entry.request_body_json)
+                entry_id = entry.id
+                idempotency_key = entry.idempotency_key
+
+            def record_attempt() -> None:
+                with self._session_factory() as attempt_session:
+                    mark_attempt(attempt_session, entry_id)
+
+            try:
+                response = await self._request_with_retry(
+                    "POST",
+                    path,
+                    api_key=resolved_key,
+                    priority=PRIORITY_HIGH,
+                    json_body=body_to_send,
+                    extra_headers={"Idempotency-Key": idempotency_key},
+                    on_attempt=record_attempt,
+                )
+            except TMSPermanentError as exc:
+                with self._session_factory() as err_session:
+                    mark_failed_permanent(
+                        err_session,
+                        entry_id,
+                        response_status=exc.status_code,
+                        response_body=exc.body,
+                        error=str(exc),
+                    )
+                raise
+            except TMSClientError as exc:
+                with self._session_factory() as amb_session:
+                    mark_ambiguous(amb_session, entry_id, error=str(exc))
+                raise TMSAmbiguousWriteError(
+                    idempotency_key=idempotency_key,
+                    message=(
+                        f"Write {intent_type} for AWB {awb} ended with ambiguous outcome "
+                        f"under Idempotency-Key {idempotency_key}: {exc}"
+                    ),
+                ) from exc
+
+            parsed_body = _safe_parse_json(response)
+            with self._session_factory() as ok_session:
+                mark_succeeded(
+                    ok_session,
+                    entry_id,
+                    response_status=response.status_code,
+                    response_body=parsed_body,
+                )
+            return parsed_body
+
+    # --- Read Endpoints ---
+
+    async def get_ndr_by_awb(
+        self, awb: str, api_key: str | None = None
+    ) -> dict[str, Any]:
+        """Fetch NDR record(s) for a single AWB (HIGH priority, single request)."""
+        resolved_key = self._resolve_api_key(api_key)
+        response = await self._request_with_retry(
+            "GET",
+            "/v1/ndr",
+            api_key=resolved_key,
+            priority=PRIORITY_HIGH,
+            params={"awb": awb},
+        )
+        return _safe_parse_json(response)
+
+    async def list_ndr_pages(
+        self,
+        status: str = "open",
+        per_page: int = 50,
+        max_pages: int | None = None,
+        api_key: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Paginate GET /v1/ndr at LOW priority until next_page is None or max_pages reached."""
+        resolved_key = self._resolve_api_key(api_key)
+        results: list[dict[str, Any]] = []
+        page = 1
+        pages_fetched = 0
+
+        while True:
+            if max_pages is not None and pages_fetched >= max_pages:
+                break
+            response = await self._request_with_retry(
+                "GET",
+                "/v1/ndr",
+                api_key=resolved_key,
+                priority=PRIORITY_LOW,
+                params={"status": status, "page": page, "per_page": per_page},
+            )
+            payload = _safe_parse_json(response)
+            items = payload.get("data", [])
+            if isinstance(items, list):
+                results.extend(items)
+            pages_fetched += 1
+            next_page = payload.get("next_page")
+            if next_page is None:
+                break
+            page = int(next_page)
+
+        return results
+
+    async def get_shipment(
+        self, awb: str, api_key: str | None = None
+    ) -> dict[str, Any]:
+        """Fetch shipment details and timeline for an AWB (HIGH priority)."""
+        resolved_key = self._resolve_api_key(api_key)
+        response = await self._request_with_retry(
+            "GET",
+            f"/v1/shipments/{awb}",
+            api_key=resolved_key,
+            priority=PRIORITY_HIGH,
+        )
+        return _safe_parse_json(response)
+
+    async def check_pincode(
+        self, pincode: str, api_key: str | None = None
+    ) -> dict[str, Any]:
+        """Validate 6-digit Indian pincode locally, then query TMS serviceability (HIGH priority)."""
+        clean_pincode = validate_pincode(pincode)
+        resolved_key = self._resolve_api_key(api_key)
+        response = await self._request_with_retry(
+            "GET",
+            f"/v1/pincodes/{clean_pincode}",
+            api_key=resolved_key,
+            priority=PRIORITY_HIGH,
+        )
+        return _safe_parse_json(response)
+
+    # --- Sandbox Helper Endpoints ---
+
+    async def create_sandbox_tenant(self, name: str) -> dict[str, Any]:
+        """Create an ephemeral sandbox tenant."""
+        response = await self._request_with_retry(
+            "POST",
+            "/v1/sandbox/tenants",
+            api_key=None,
+            priority=PRIORITY_HIGH,
+            json_body={"name": name},
+        )
+        return _safe_parse_json(response)
+
+    async def create_sandbox_ndr(
+        self,
+        reason_code: str,
+        language: str,
+        customer_name: str,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Create a synthetic NDR in the sandbox tenant."""
+        resolved_key = self._resolve_api_key(api_key)
+        response = await self._request_with_retry(
+            "POST",
+            "/v1/sandbox/ndr",
+            api_key=resolved_key,
+            priority=PRIORITY_HIGH,
+            json_body={
+                "reason_code": reason_code,
+                "language": language,
+                "customer_name": customer_name,
+            },
+        )
+        return _safe_parse_json(response)
+
+    # --- Idempotent Write Endpoints ---
+
+    async def schedule_reattempt(
+        self,
+        awb: str,
+        date_str: str,
+        slot: str,
+        note: str = "",
+        api_key: str | None = None,
+        ndr_id: str | None = None,
+        now_ist: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Validate IST date/slot locally and idempotently schedule a re-attempt."""
+        validate_reattempt(date_str, slot, now_ist=now_ist)
+        return await self._execute_ledgered_write(
+            awb=awb,
+            intent_type="reattempt",
+            path=f"/v1/shipments/{awb}/reattempt",
+            payload={"date": date_str.strip(), "slot": slot, "note": note},
+            api_key=api_key,
+            ndr_id=ndr_id,
+        )
+
+    async def update_address(
+        self,
+        awb: str,
+        line1: str,
+        landmark: str,
+        city: str,
+        pincode: str,
+        api_key: str | None = None,
+        ndr_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Validate pincode locally and idempotently update delivery address."""
+        clean_pincode = validate_pincode(pincode)
+        return await self._execute_ledgered_write(
+            awb=awb,
+            intent_type="address",
+            path=f"/v1/shipments/{awb}/address",
+            payload={
+                "line1": line1,
+                "landmark": landmark,
+                "city": city,
+                "pincode": clean_pincode,
+            },
+            api_key=api_key,
+            ndr_id=ndr_id,
+        )
+
+    async def switch_to_prepaid(
+        self,
+        awb: str,
+        api_key: str | None = None,
+        ndr_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently switch shipment payment mode to prepaid."""
+        return await self._execute_ledgered_write(
+            awb=awb,
+            intent_type="payment_mode",
+            path=f"/v1/shipments/{awb}/payment-mode",
+            payload={"mode": "prepaid"},
+            api_key=api_key,
+            ndr_id=ndr_id,
+        )
+
+    async def mark_rto(
+        self,
+        awb: str,
+        reason: str,
+        api_key: str | None = None,
+        ndr_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently mark shipment for Return-to-Origin."""
+        return await self._execute_ledgered_write(
+            awb=awb,
+            intent_type="rto",
+            path=f"/v1/shipments/{awb}/rto",
+            payload={"reason": reason},
+            api_key=api_key,
+            ndr_id=ndr_id,
+        )
+
+    async def mark_opt_out(
+        self,
+        awb: str,
+        api_key: str | None = None,
+        ndr_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently opt the shipment/customer out of further outreach."""
+        return await self._execute_ledgered_write(
+            awb=awb,
+            intent_type="opt_out",
+            path=f"/v1/shipments/{awb}/opt-out",
+            payload={},
+            api_key=api_key,
+            ndr_id=ndr_id,
+        )
