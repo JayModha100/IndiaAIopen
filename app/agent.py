@@ -1698,7 +1698,12 @@ async def handle_customer_message(
     )
 
 
-def trigger_no_reply_reminder(session: Session, conversation_id: str) -> list[str]:
+def trigger_no_reply_reminder(
+    session: Session,
+    conversation_id: str,
+    *,
+    now_utc: datetime | None = None,
+) -> list[str]:
     """Send 1 polite reminder if eligible; suppress on takeover, opt-out, or closed states."""
     conversation = session.get(Conversation, conversation_id)
     if conversation is None:
@@ -1732,14 +1737,28 @@ def trigger_no_reply_reminder(session: Session, conversation_id: str) -> list[st
         )
         conversation.reminder_sent = True
         session.commit()
-        append_timeline_event(
+        ev = append_timeline_event(
             session,
             awb=shipment.awb,
             event_type="reminder_sent",
             summary="Sent 1 polite no-reply reminder",
             conversation_id=conversation.id,
         )
-        return _save_agent_reply(session, conversation, lang, reminder_text)
+        replies = _save_agent_reply(session, conversation, lang, reminder_text)
+        if now_utc is not None:
+            stamp = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+            ev.created_at = stamp
+            last_msg = (
+                session.query(Message)
+                .filter(Message.conversation_id == conversation.id, Message.sender == "agent")
+                .order_by(Message.id.desc())
+                .first()
+            )
+            if last_msg is not None:
+                last_msg.created_at = stamp
+            conversation.last_message_at = stamp
+            session.commit()
+        return replies
 
     # Second call after reminder_sent=True -> escalate to Ops, send no second reminder
     close_conversation(
@@ -1749,7 +1768,7 @@ def trigger_no_reply_reminder(session: Session, conversation_id: str) -> list[st
         shipment_status="escalated_ops",
         outcome_action="no_reply",
     )
-    append_timeline_event(
+    ev = append_timeline_event(
         session,
         awb=shipment.awb,
         event_type="escalated_ops",
@@ -1757,4 +1776,8 @@ def trigger_no_reply_reminder(session: Session, conversation_id: str) -> list[st
         conversation_id=conversation.id,
         metadata={"reason": "no_reply"},
     )
+    if now_utc is not None:
+        stamp = now_utc if now_utc.tzinfo is not None else now_utc.replace(tzinfo=timezone.utc)
+        ev.created_at = stamp
+        session.commit()
     return []

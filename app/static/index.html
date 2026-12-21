@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dellivery NDR Rescue — Ops Console</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-100 text-slate-900 min-h-screen">
+  <header class="bg-slate-900 text-white px-6 py-4 shadow">
+    <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h1 class="text-xl font-semibold tracking-tight">Dellivery NDR Rescue — Ops Console</h1>
+        <p id="sync-status" class="text-xs text-slate-300 mt-0.5"></p>
+      </div>
+      <div class="flex flex-wrap items-center gap-3">
+        <label class="inline-flex items-center gap-2 text-sm text-slate-200 cursor-pointer select-none">
+          <input id="auto-refresh-toggle" type="checkbox" class="rounded border-slate-500" checked />
+          <span>Auto-refresh (5s)</span>
+        </label>
+        <button id="sync-ndrs-btn" type="button" class="bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-medium px-4 py-2 rounded-md shadow-sm transition">
+          Sync NDRs
+        </button>
+        <a href="/chat" target="_blank" rel="noopener noreferrer" class="bg-slate-700 hover:bg-slate-600 text-white text-sm font-medium px-4 py-2 rounded-md transition">
+          Customer Chat Simulator
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-5">
+    <!-- Metrics Strip -->
+    <section class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3">
+      <div class="bg-white rounded-lg p-3 shadow-sm border border-slate-200">
+        <div class="text-xs uppercase text-slate-500 font-medium">Contacted</div>
+        <div id="metric-contacted" class="text-2xl font-bold mt-1">0</div>
+      </div>
+      <div class="bg-white rounded-lg p-3 shadow-sm border border-slate-200">
+        <div class="text-xs uppercase text-slate-500 font-medium">Resolved</div>
+        <div id="metric-resolved" class="text-2xl font-bold mt-1">0</div>
+      </div>
+      <div class="bg-white rounded-lg p-3 shadow-sm border border-slate-200">
+        <div class="text-xs uppercase text-slate-500 font-medium">Rescued %</div>
+        <div id="metric-rescued-pct" class="text-2xl font-bold text-emerald-700 mt-1">0.0%</div>
+      </div>
+      <div class="bg-white rounded-lg p-3 shadow-sm border border-slate-200">
+        <div class="text-xs uppercase text-slate-500 font-medium">RTO Confirmed</div>
+        <div id="metric-rto" class="text-2xl font-bold text-amber-700 mt-1">0</div>
+      </div>
+      <div class="bg-white rounded-lg p-3 shadow-sm border border-slate-200">
+        <div class="text-xs uppercase text-slate-500 font-medium">Opted Out</div>
+        <div id="metric-opted-out" class="text-2xl font-bold text-rose-700 mt-1">0</div>
+      </div>
+      <div class="bg-white rounded-lg p-3 shadow-sm border border-slate-200">
+        <div class="text-xs uppercase text-slate-500 font-medium">Escalated to Ops</div>
+        <div id="metric-escalated" class="text-2xl font-bold text-indigo-700 mt-1">0</div>
+      </div>
+      <div class="bg-white rounded-lg p-3 shadow-sm border border-slate-200">
+        <div class="text-xs uppercase text-slate-500 font-medium">Median Resolve</div>
+        <div id="metric-median-resolve" class="text-2xl font-bold mt-1">—</div>
+      </div>
+    </section>
+
+    <!-- Filter Bar -->
+    <section class="bg-white rounded-lg p-4 shadow-sm border border-slate-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+      <div>
+        <label for="filter-status" class="block text-xs font-medium text-slate-600 mb-1">Status</label>
+        <select id="filter-status" class="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm bg-white">
+          <option value="">All Statuses</option>
+          <option value="open">open</option>
+          <option value="in_progress">in_progress</option>
+          <option value="rescued">rescued</option>
+          <option value="rto_confirmed">rto_confirmed</option>
+          <option value="opted_out">opted_out</option>
+          <option value="escalated_ops">escalated_ops</option>
+          <option value="closed_abusive">closed_abusive</option>
+          <option value="human_takeover">human_takeover</option>
+          <option value="awaiting_confirmation">awaiting_confirmation</option>
+        </select>
+      </div>
+      <div>
+        <label for="filter-reason" class="block text-xs font-medium text-slate-600 mb-1">Reason Code</label>
+        <select id="filter-reason" class="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm bg-white">
+          <option value="">All Reasons</option>
+          <option value="CUSTOMER_NOT_REACHABLE">CUSTOMER_NOT_REACHABLE</option>
+          <option value="ADDRESS_ISSUE">ADDRESS_ISSUE</option>
+          <option value="FUTURE_DELIVERY_REQUESTED">FUTURE_DELIVERY_REQUESTED</option>
+          <option value="CUSTOMER_REFUSED">CUSTOMER_REFUSED</option>
+          <option value="COD_NOT_READY">COD_NOT_READY</option>
+        </select>
+      </div>
+      <div>
+        <label for="filter-language" class="block text-xs font-medium text-slate-600 mb-1">Language</label>
+        <select id="filter-language" class="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm bg-white">
+          <option value="">All Languages</option>
+          <option value="en">en</option>
+          <option value="hinglish">hinglish</option>
+          <option value="hi">hi</option>
+          <option value="ta">ta</option>
+        </select>
+      </div>
+      <div>
+        <label for="filter-brand" class="block text-xs font-medium text-slate-600 mb-1">Brand</label>
+        <select id="filter-brand" class="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm bg-white">
+          <option value="">All Brands</option>
+        </select>
+      </div>
+      <div>
+        <label for="filter-search" class="block text-xs font-medium text-slate-600 mb-1">Search AWB / Name</label>
+        <input id="filter-search" type="search" placeholder="e.g. DLVR123 or Asha" class="w-full rounded-md border border-slate-300 px-3 py-1.5 text-sm" />
+      </div>
+    </section>
+
+    <!-- Two-Column Workspace -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      <!-- Left: Conversation List -->
+      <div class="lg:col-span-5 bg-white rounded-lg shadow-sm border border-slate-200 overflow-hidden">
+        <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+          <h2 class="text-sm font-semibold text-slate-700">NDR Conversations</h2>
+          <span id="conversation-count" class="text-xs text-slate-500">0 shown</span>
+        </div>
+        <div id="conversation-list" class="divide-y divide-slate-200 max-h-[70vh] overflow-y-auto"></div>
+      </div>
+
+      <!-- Right: Detail + Thread + Timeline -->
+      <div class="lg:col-span-7 space-y-4">
+        <div id="detail-empty" class="bg-white rounded-lg p-8 shadow-sm border border-slate-200 text-center text-slate-500 text-sm">
+          Select a conversation on the left to inspect messages, takeover controls, and per-shipment timeline.
+        </div>
+
+        <div id="detail-panel" class="hidden space-y-4">
+          <!-- Detail Header -->
+          <div class="bg-white rounded-lg p-4 shadow-sm border border-slate-200 space-y-3">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <div class="flex flex-wrap items-center gap-2">
+                  <span id="detail-awb" class="text-lg font-bold text-slate-900"></span>
+                  <span id="detail-status" class="text-xs font-semibold px-2.5 py-0.5 rounded-full bg-slate-100 text-slate-800"></span>
+                  <span id="detail-lang" class="text-xs font-medium px-2 py-0.5 rounded bg-blue-50 text-blue-700"></span>
+                </div>
+                <p id="detail-meta" class="text-sm text-slate-600 mt-1"></p>
+                <p id="detail-address" class="text-xs text-slate-500 mt-0.5"></p>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <button id="takeover-btn" type="button" class="text-xs font-semibold px-3 py-1.5 rounded-md border transition"></button>
+                <button id="reminder-btn" type="button" class="text-xs font-semibold px-3 py-1.5 rounded-md bg-amber-600 hover:bg-amber-500 text-white transition">
+                  Send Reminder / Escalate
+                </button>
+                <a id="open-chat-link" href="/chat" target="_blank" rel="noopener noreferrer" class="text-xs font-semibold px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-600 text-white transition">
+                  Open in Customer Chat
+                </a>
+              </div>
+            </div>
+            <div id="detail-banner" class="hidden text-xs font-medium px-3 py-2 rounded-md"></div>
+          </div>
+
+          <!-- Live Message Thread + Reply -->
+          <div class="bg-white rounded-lg shadow-sm border border-slate-200 overflow-hidden">
+            <div class="px-4 py-2.5 border-b border-slate-200 bg-slate-50">
+              <h3 class="text-sm font-semibold text-slate-700">Conversation Thread</h3>
+            </div>
+            <div id="message-thread" class="p-4 space-y-3 max-h-80 overflow-y-auto bg-slate-50"></div>
+            <form id="ops-reply-form" class="p-3 border-t border-slate-200 bg-white flex gap-2">
+              <input id="ops-reply-input" type="text" placeholder="Enable Human Takeover to send a manual ops reply..." class="flex-1 rounded-md border border-slate-300 px-3 py-2 text-sm disabled:bg-slate-100 disabled:text-slate-400" disabled />
+              <button id="ops-reply-submit" type="submit" class="px-4 py-2 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium disabled:opacity-40" disabled>
+                Send
+              </button>
+            </form>
+          </div>
+
+          <!-- Per-Shipment Timeline -->
+          <div class="bg-white rounded-lg shadow-sm border border-slate-200 overflow-hidden">
+            <div class="px-4 py-2.5 border-b border-slate-200 bg-slate-50">
+              <h3 class="text-sm font-semibold text-slate-700">Per-Shipment Timeline</h3>
+            </div>
+            <ul id="shipment-timeline" class="divide-y divide-slate-200 max-h-72 overflow-y-auto"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const CLOSED_STATES = new Set(["resolved", "opted_out", "escalated_ops", "closed_abusive"]);
+      let selectedConversationId = null;
+      let currentDetail = null;
+      const knownBrands = new Set();
+
+      const el = (id) => document.getElementById(id);
+
+      function formatDuration(seconds) {
+        if (seconds === null || seconds === undefined || Number.isNaN(seconds)) {
+          return "—";
+        }
+        const total = Math.max(0, Math.round(Number(seconds)));
+        if (total < 60) return total + "s";
+        const mins = Math.round(total / 60);
+        if (mins < 60) return mins + "m";
+        const hrs = Math.floor(mins / 60);
+        const rem = mins % 60;
+        return rem > 0 ? hrs + "h " + rem + "m" : hrs + "h";
+      }
+
+      function formatTimestamp(iso) {
+        if (!iso) return "";
+        try {
+          return new Date(iso).toLocaleString();
+        } catch (_err) {
+          return String(iso);
+        }
+      }
+
+      function clearChildren(node) {
+        while (node.firstChild) {
+          node.removeChild(node.firstChild);
+        }
+      }
+
+      async function apiFetch(url, options) {
+        const resp = await fetch(url, Object.assign({ credentials: "same-origin" }, options || {}));
+        if (!resp.ok) {
+          let detail = "Request failed (" + resp.status + ")";
+          try {
+            const data = await resp.json();
+            if (data && data.detail) detail = String(data.detail);
+          } catch (_err) {}
+          throw new Error(detail);
+        }
+        return resp.json();
+      }
+
+      async function loadMetrics() {
+        const m = await apiFetch("/api/ops/metrics");
+        el("metric-contacted").textContent = String(m.contacted ?? 0);
+        el("metric-resolved").textContent = String(m.resolved ?? 0);
+        el("metric-rescued-pct").textContent = (m.rescued_pct ?? 0).toFixed(1) + "%";
+        el("metric-rto").textContent = String(m.rto_confirmed ?? 0);
+        el("metric-opted-out").textContent = String(m.opted_out ?? 0);
+        el("metric-escalated").textContent = String(m.escalated_ops ?? 0);
+        el("metric-median-resolve").textContent = formatDuration(m.median_time_to_resolve_seconds);
+      }
+
+      function updateBrandFilterOptions(conversations) {
+        const select = el("filter-brand");
+        const previous = select.value;
+        conversations.forEach((item) => {
+          const b = item.shipment && item.shipment.brand;
+          if (b && !knownBrands.has(b)) {
+            knownBrands.add(b);
+            const opt = document.createElement("option");
+            opt.value = b;
+            opt.textContent = b;
+            select.appendChild(opt);
+          }
+        });
+        select.value = previous;
+      }
+
+      function renderConversationList(data) {
+        const list = el("conversation-list");
+        clearChildren(list);
+        const conversations = Array.isArray(data.conversations) ? data.conversations : [];
+        updateBrandFilterOptions(conversations);
+        el("conversation-count").textContent = conversations.length + " of " + (data.total ?? conversations.length);
+
+        if (conversations.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "p-6 text-center text-sm text-slate-500";
+          empty.textContent = "No matching NDR conversations found.";
+          list.appendChild(empty);
+          return;
+        }
+
+        conversations.forEach((item) => {
+          const ship = item.shipment || {};
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className =
+            "w-full text-left px-4 py-3 hover:bg-slate-50 transition block " +
+            (item.id === selectedConversationId ? "bg-emerald-50 border-l-4 border-emerald-600" : "");
+
+          const topRow = document.createElement("div");
+          topRow.className = "flex items-center justify-between gap-2";
+
+          const awbEl = document.createElement("span");
+          awbEl.className = "font-semibold text-sm text-slate-900";
+          awbEl.textContent = ship.awb || item.awb;
+
+          const badgeGroup = document.createElement("div");
+          badgeGroup.className = "flex flex-wrap items-center gap-1";
+
+          const statusPill = document.createElement("span");
+          statusPill.className = "text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-200 text-slate-800";
+          statusPill.textContent = ship.status || item.state;
+          badgeGroup.appendChild(statusPill);
+
+          const langPill = document.createElement("span");
+          langPill.className = "text-[11px] font-medium px-1.5 py-0.5 rounded bg-blue-50 text-blue-700";
+          langPill.textContent = item.language;
+          badgeGroup.appendChild(langPill);
+
+          if (item.human_takeover) {
+            const takePill = document.createElement("span");
+            takePill.className = "text-[11px] font-semibold px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800";
+            takePill.textContent = "TAKEOVER";
+            badgeGroup.appendChild(takePill);
+          }
+          if (item.opted_out) {
+            const optPill = document.createElement("span");
+            optPill.className = "text-[11px] font-semibold px-1.5 py-0.5 rounded bg-rose-100 text-rose-800";
+            optPill.textContent = "OPT-OUT";
+            badgeGroup.appendChild(optPill);
+          }
+
+          topRow.appendChild(awbEl);
+          topRow.appendChild(badgeGroup);
+
+          const subRow = document.createElement("div");
+          subRow.className = "text-xs text-slate-600 mt-1";
+          subRow.textContent =
+            (ship.brand || "Unknown Brand") +
+            " • " +
+            (ship.reason_code || "") +
+            (ship.customer_name ? " • " + ship.customer_name : "");
+
+          const previewRow = document.createElement("div");
+          previewRow.className = "text-xs text-slate-500 mt-1 truncate";
+          previewRow.textContent =
+            item.latest_message && item.latest_message.text
+              ? item.latest_message.sender + ": " + item.latest_message.text
+              : "No messages yet";
+
+          btn.appendChild(topRow);
+          btn.appendChild(subRow);
+          btn.appendChild(previewRow);
+          btn.addEventListener("click", () => {
+            selectedConversationId = item.id;
+            loadConversationDetail(item.id);
+            renderConversationList(data);
+          });
+          list.appendChild(btn);
+        });
+      }
+
+      function renderDetail(detail) {
+        currentDetail = detail;
+        el("detail-empty").classList.add("hidden");
+        el("detail-panel").classList.remove("hidden");
+
+        const conv = detail.conversation;
+        const ship = detail.shipment;
+
+        el("detail-awb").textContent = ship.awb;
+        el("detail-status").textContent = ship.status + " (" + conv.state + ")";
+        el("detail-lang").textContent = conv.language;
+        el("detail-meta").textContent =
+          (ship.brand || "Dellivery") +
+          " • " +
+          ship.reason_code +
+          " • " +
+          (ship.customer_name || "Customer") +
+          (ship.customer_phone ? " (" + ship.customer_phone + ")" : "");
+
+        const addrParts = [ship.address_line1, ship.address_landmark, ship.address_city, ship.address_pincode].filter(Boolean);
+        el("detail-address").textContent = addrParts.length ? "Address: " + addrParts.join(", ") : "";
+        el("open-chat-link").href = "/chat?conversation_id=" + encodeURIComponent(conv.id);
+
+        const isOptedOut = Boolean(conv.opted_out || ship.status === "opted_out");
+        const isClosed = CLOSED_STATES.has(conv.state);
+
+        const takeoverBtn = el("takeover-btn");
+        if (conv.human_takeover) {
+          takeoverBtn.textContent = "Release Takeover";
+          takeoverBtn.className = "text-xs font-semibold px-3 py-1.5 rounded-md border border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-500 transition";
+        } else {
+          takeoverBtn.textContent = "Enable Human Takeover";
+          takeoverBtn.className = "text-xs font-semibold px-3 py-1.5 rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 transition";
+        }
+        takeoverBtn.disabled = isOptedOut || isClosed;
+
+        const reminderBtn = el("reminder-btn");
+        reminderBtn.disabled = isOptedOut || isClosed || Boolean(conv.human_takeover);
+        reminderBtn.classList.toggle("opacity-40", reminderBtn.disabled);
+
+        const banner = el("detail-banner");
+        if (isOptedOut) {
+          banner.textContent = "Customer opted out (STOP). Outbound replies and reminders are permanently disabled.";
+          banner.className = "text-xs font-medium px-3 py-2 rounded-md bg-rose-50 text-rose-800 border border-rose-200";
+          banner.classList.remove("hidden");
+        } else if (conv.human_takeover && !isClosed) {
+          banner.textContent = "Human Takeover is ACTIVE. AI auto-replies and automated reminders are paused.";
+          banner.className = "text-xs font-medium px-3 py-2 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200";
+          banner.classList.remove("hidden");
+        } else {
+          banner.classList.add("hidden");
+        }
+
+        const replyInput = el("ops-reply-input");
+        const replySubmit = el("ops-reply-submit");
+        const canReply = Boolean(conv.human_takeover) && !isOptedOut && !isClosed;
+        replyInput.disabled = !canReply;
+        replySubmit.disabled = !canReply;
+        replyInput.placeholder = isOptedOut
+          ? "Blocked: customer has opted out"
+          : isClosed
+          ? "Conversation closed (" + conv.state + ")"
+          : conv.human_takeover
+          ? "Type manual ops reply..."
+          : "Enable Human Takeover to send a manual ops reply...";
+
+        // Messages thread (strictly textContent)
+        const thread = el("message-thread");
+        clearChildren(thread);
+        (detail.messages || []).forEach((msg) => {
+          const wrapper = document.createElement("div");
+          const isCustomer = msg.sender === "customer";
+          wrapper.className = "flex flex-col " + (isCustomer ? "items-start" : "items-end");
+
+          const bubble = document.createElement("div");
+          bubble.className =
+            "max-w-[82%] rounded-lg px-3 py-2 text-sm shadow-sm " +
+            (isCustomer
+              ? "bg-white border border-slate-200 text-slate-900"
+              : msg.sender === "human_ops"
+              ? "bg-indigo-600 text-white"
+              : "bg-emerald-600 text-white");
+
+          const roleLabel = document.createElement("div");
+          roleLabel.className = "text-[10px] font-semibold uppercase opacity-80 mb-0.5";
+          roleLabel.textContent = msg.sender;
+
+          const bodyText = document.createElement("div");
+          bodyText.className = "whitespace-pre-wrap break-words";
+          bodyText.textContent = msg.text;
+
+          const ts = document.createElement("div");
+          ts.className = "text-[10px] opacity-75 mt-1 text-right";
+          ts.textContent = formatTimestamp(msg.created_at);
+
+          bubble.appendChild(roleLabel);
+          bubble.appendChild(bodyText);
+          bubble.appendChild(ts);
+          wrapper.appendChild(bubble);
+          thread.appendChild(wrapper);
+        });
+        thread.scrollTop = thread.scrollHeight;
+
+        // Per-Shipment Timeline (strictly textContent)
+        const timelineEl = el("shipment-timeline");
+        clearChildren(timelineEl);
+        (detail.timeline || []).forEach((ev) => {
+          const li = document.createElement("li");
+          li.className = "px-4 py-2.5 text-sm flex items-start justify-between gap-3";
+
+          const left = document.createElement("div");
+          const typeBadge = document.createElement("span");
+          typeBadge.className = "inline-block text-xs font-mono font-semibold text-slate-700 bg-slate-100 px-2 py-0.5 rounded mr-2";
+          typeBadge.textContent = ev.event_type;
+
+          const summarySpan = document.createElement("span");
+          summarySpan.className = "text-slate-800";
+          summarySpan.textContent = ev.summary;
+
+          left.appendChild(typeBadge);
+          left.appendChild(summarySpan);
+
+          const right = document.createElement("span");
+          right.className = "text-xs text-slate-400 whitespace-nowrap";
+          right.textContent = formatTimestamp(ev.created_at);
+
+          li.appendChild(left);
+          li.appendChild(right);
+          timelineEl.appendChild(li);
+        });
+      }
+
+      async function loadConversations() {
+        const params = new URLSearchParams();
+        if (el("filter-status").value) params.set("status", el("filter-status").value);
+        if (el("filter-reason").value) params.set("reason_code", el("filter-reason").value);
+        if (el("filter-language").value) params.set("language", el("filter-language").value);
+        if (el("filter-brand").value) params.set("brand", el("filter-brand").value);
+        if (el("filter-search").value.trim()) params.set("q", el("filter-search").value.trim());
+        const query = params.toString();
+        const data = await apiFetch("/api/ops/conversations" + (query ? "?" + query : ""));
+        renderConversationList(data);
+      }
+
+      async function loadConversationDetail(conversationId) {
+        if (!conversationId) return;
+        const detail = await apiFetch("/api/ops/conversations/" + encodeURIComponent(conversationId));
+        renderDetail(detail);
+      }
+
+      async function refreshAll() {
+        try {
+          await Promise.all([
+            loadMetrics(),
+            loadConversations(),
+            selectedConversationId ? loadConversationDetail(selectedConversationId) : Promise.resolve(),
+          ]);
+        } catch (err) {
+          el("sync-status").textContent = err.message;
+        }
+      }
+
+      el("sync-ndrs-btn").addEventListener("click", async () => {
+        el("sync-status").textContent = "Polling TMS...";
+        try {
+          const res = await apiFetch("/api/ops/poll", { method: "POST" });
+          el("sync-status").textContent =
+            "Synced: fetched " +
+            res.poll.fetched +
+            ", ingested " +
+            res.poll.ingested +
+            ", started " +
+            res.poll.conversations_started +
+            ", reminded " +
+            res.reminders.reminded +
+            ", escalated " +
+            res.reminders.escalated;
+          await refreshAll();
+        } catch (err) {
+          el("sync-status").textContent = err.message;
+        }
+      });
+
+      el("takeover-btn").addEventListener("click", async () => {
+        if (!currentDetail) return;
+        const nextEnabled = !currentDetail.conversation.human_takeover;
+        try {
+          await apiFetch("/api/ops/conversations/" + encodeURIComponent(currentDetail.conversation.id) + "/takeover", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: nextEnabled }),
+          });
+          await refreshAll();
+        } catch (err) {
+          el("sync-status").textContent = err.message;
+        }
+      });
+
+      el("reminder-btn").addEventListener("click", async () => {
+        if (!currentDetail) return;
+        try {
+          await apiFetch("/api/ops/conversations/" + encodeURIComponent(currentDetail.conversation.id) + "/reminder", {
+            method: "POST",
+          });
+          await refreshAll();
+        } catch (err) {
+          el("sync-status").textContent = err.message;
+        }
+      });
+
+      el("ops-reply-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!currentDetail) return;
+        const input = el("ops-reply-input");
+        const text = input.value.trim();
+        if (!text) return;
+        try {
+          await apiFetch("/api/ops/conversations/" + encodeURIComponent(currentDetail.conversation.id) + "/reply", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: text }),
+          });
+          input.value = "";
+          await refreshAll();
+        } catch (err) {
+          el("sync-status").textContent = err.message;
+        }
+      });
+
+      ["filter-status", "filter-reason", "filter-language", "filter-brand"].forEach((id) => {
+        el(id).addEventListener("change", refreshAll);
+      });
+      el("filter-search").addEventListener("input", refreshAll);
+
+      setInterval(() => {
+        if (el("auto-refresh-toggle").checked) {
+          refreshAll();
+        }
+      }, 5000);
+
+      refreshAll();
+    })();
+  </script>
+</body>
+</html>

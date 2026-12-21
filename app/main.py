@@ -1,27 +1,35 @@
-"""FastAPI entrypoint for Dellivery NDR Rescue with env-gated eval hooks."""
+"""FastAPI entrypoint for Dellivery NDR Rescue (Ops Console, Customer Chat, Poller, Eval)."""
 
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import logging
+from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.agent import generate_opener, handle_customer_message, normalize_language
+import app.config as config_module
 from app.config import settings
 from app.db import SessionLocal, init_db
 from app.llm_client import GeminiLLMClient
 from app.models import Conversation
+from app.ops_routes import require_ops_auth, router as ops_router
+from app.poller import poll_open_ndrs, sweep_no_reply_reminders
 from app.state_store import (
     CustomerOptedOutError,
     TenantMismatchError,
     add_message,
-    upsert_shipment_from_ndr,
     create_conversation,
+    upsert_shipment_from_ndr,
 )
 from app.tms_client import TMSClient, TMSClientError
 
 logger = logging.getLogger(__name__)
+
+_STATIC_DIR = Path(__file__).resolve().parent / "static"
 
 
 class EvalConversationCreateRequest(BaseModel):
@@ -37,17 +45,72 @@ class EvalMessageCreateRequest(BaseModel):
     text: str
 
 
+async def _poller_loop(fastapi_app: FastAPI) -> None:
+    """Periodic background LOW-priority NDR poll + reminder/escalation sweep."""
+    while True:
+        runtime_settings = (
+            getattr(fastapi_app.state, "settings_override", None)
+            or config_module.settings
+        )
+        session_factory = (
+            getattr(fastapi_app.state, "session_factory", None) or SessionLocal
+        )
+        tms_client = getattr(fastapi_app.state, "tms_client", None)
+        if tms_client is None:
+            tms_client = TMSClient(
+                session_factory=session_factory,
+                api_key=runtime_settings.tms_api_key,
+            )
+            fastapi_app.state.tms_client = tms_client
+            fastapi_app.state.owned_tms_client = tms_client
+
+        try:
+            await poll_open_ndrs(
+                session_factory,
+                tms_client,
+                api_key=runtime_settings.tms_api_key,
+                max_pages=None,
+                max_new_conversations=runtime_settings.max_new_conversations_per_poll,
+            )
+            with session_factory() as session:
+                sweep_no_reply_reminders(
+                    session,
+                    reminder_after_minutes=runtime_settings.reminder_after_minutes,
+                    escalate_after_minutes=runtime_settings.escalate_after_minutes,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Background poller cycle failed: %s", type(exc).__name__)
+
+        await asyncio.sleep(runtime_settings.poll_interval_seconds)
+
+
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
-    """Initialize database schema on startup and release shared eval clients on shutdown."""
+    """Initialize DB schema, optionally start background poller, and clean up on exit."""
     init_db()
-    yield
-    owned_tms = getattr(fastapi_app.state, "owned_tms_client", None)
-    if owned_tms is not None:
-        await owned_tms.aclose()
+    runtime_settings = (
+        getattr(fastapi_app.state, "settings_override", None) or config_module.settings
+    )
+    poller_task: asyncio.Task[None] | None = None
+    if runtime_settings.enable_poller and runtime_settings.tms_api_key:
+        poller_task = asyncio.create_task(_poller_loop(fastapi_app))
+
+    try:
+        yield
+    finally:
+        if poller_task is not None:
+            poller_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await poller_task
+        owned_tms = getattr(fastapi_app.state, "owned_tms_client", None)
+        if owned_tms is not None:
+            await owned_tms.aclose()
 
 
 app = FastAPI(title="Dellivery NDR Rescue", lifespan=lifespan)
+app.include_router(ops_router)
 
 
 def _ensure_eval_hooks_enabled() -> None:
@@ -76,6 +139,18 @@ def _get_llm_client() -> GeminiLLMClient | None:
     client = GeminiLLMClient()
     app.state.llm_client = client
     return client
+
+
+@app.get("/")
+def ops_console(_ops_user: str = Depends(require_ops_auth)) -> FileResponse:
+    """Serve the Ops Console UI behind HTTP Basic auth."""
+    return FileResponse(_STATIC_DIR / "index.html", media_type="text/html")
+
+
+@app.get("/chat")
+def customer_chat_ui() -> FileResponse:
+    """Serve the WhatsApp-style customer web chat UI."""
+    return FileResponse(_STATIC_DIR / "chat.html", media_type="text/html")
 
 
 @app.get("/health")

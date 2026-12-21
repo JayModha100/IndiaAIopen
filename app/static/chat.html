@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dellivery Support — Customer Chat</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-200 min-h-screen flex items-center justify-center p-4">
+  <div class="w-full max-w-md bg-white rounded-2xl shadow-xl overflow-hidden border border-slate-300 flex flex-col h-[86vh] max-h-[760px]">
+    <!-- WhatsApp-style Header -->
+    <header class="bg-[#075e54] text-white px-4 py-3 flex items-center justify-between gap-3">
+      <div>
+        <h1 class="font-semibold text-base leading-tight">Dellivery Support</h1>
+        <p id="chat-subtitle" class="text-xs text-emerald-100 mt-0.5">WhatsApp Delivery Assistant</p>
+      </div>
+      <button id="new-demo-btn" type="button" class="text-xs bg-emerald-800 hover:bg-emerald-700 px-2.5 py-1 rounded hidden">
+        New Demo
+      </button>
+    </header>
+
+    <!-- Start Demo Panel -->
+    <section id="start-panel" class="p-5 space-y-4 overflow-y-auto flex-1 bg-[#efeae2]">
+      <div class="bg-white rounded-xl p-4 shadow-sm space-y-3 border border-slate-200">
+        <h2 class="text-sm font-semibold text-slate-800">Start Demo NDR Chat</h2>
+        <p class="text-xs text-slate-600">Launch a fresh sandbox delivery exception chat in English, Hinglish, Hindi, or Tamil.</p>
+
+        <form id="start-demo-form" class="space-y-3">
+          <div>
+            <label for="demo-reason" class="block text-xs font-medium text-slate-700 mb-1">NDR Reason Code</label>
+            <select id="demo-reason" class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm bg-white">
+              <option value="CUSTOMER_NOT_REACHABLE">CUSTOMER_NOT_REACHABLE</option>
+              <option value="ADDRESS_ISSUE">ADDRESS_ISSUE</option>
+              <option value="FUTURE_DELIVERY_REQUESTED">FUTURE_DELIVERY_REQUESTED</option>
+              <option value="CUSTOMER_REFUSED">CUSTOMER_REFUSED</option>
+              <option value="COD_NOT_READY">COD_NOT_READY</option>
+            </select>
+          </div>
+          <div>
+            <label for="demo-language" class="block text-xs font-medium text-slate-700 mb-1">Preferred Language</label>
+            <select id="demo-language" class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm bg-white">
+              <option value="en">English (en)</option>
+              <option value="hinglish">Hinglish (hinglish)</option>
+              <option value="hi">Hindi (hi)</option>
+              <option value="ta">Tamil (ta)</option>
+            </select>
+          </div>
+          <div>
+            <label for="demo-name" class="block text-xs font-medium text-slate-700 mb-1">Customer Name</label>
+            <input id="demo-name" type="text" value="Asha" class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm" />
+          </div>
+          <p id="start-error" class="hidden text-xs text-rose-700 bg-rose-50 px-2.5 py-1.5 rounded border border-rose-200"></p>
+          <button type="submit" class="w-full bg-[#128c7e] hover:bg-[#0f7a6e] text-white font-medium text-sm py-2.5 rounded-lg shadow-sm transition">
+            Start Sandbox Chat
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <!-- Chat Thread Panel -->
+    <section id="chat-panel" class="hidden flex-1 flex flex-col min-h-0 bg-[#efeae2]">
+      <div id="chat-messages" class="flex-1 p-4 space-y-2.5 overflow-y-auto"></div>
+
+      <div id="chat-status-notice" class="hidden px-4 py-2 text-xs font-medium text-center bg-amber-50 text-amber-900 border-t border-amber-200"></div>
+
+      <form id="chat-send-form" class="p-3 bg-[#f0f2f5] border-t border-slate-300 flex items-center gap-2">
+        <input id="chat-input" type="text" placeholder="Type a message..." class="flex-1 rounded-full bg-white border border-slate-300 px-4 py-2 text-sm focus:outline-none focus:border-emerald-600 disabled:bg-slate-100" />
+        <button id="chat-send-btn" type="submit" class="rounded-full bg-[#075e54] hover:bg-[#064e46] text-white text-sm font-medium px-4 py-2 disabled:opacity-40">
+          Send
+        </button>
+      </form>
+    </section>
+  </div>
+
+  <script>
+    (function () {
+      const CLOSED_STATES = new Set(["resolved", "opted_out", "escalated_ops", "closed_abusive"]);
+      let activeConversationId = null;
+
+      const el = (id) => document.getElementById(id);
+
+      function clearChildren(node) {
+        while (node.firstChild) {
+          node.removeChild(node.firstChild);
+        }
+      }
+
+      function formatTime(iso) {
+        if (!iso) return "";
+        try {
+          return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        } catch (_err) {
+          return "";
+        }
+      }
+
+      async function apiJson(url, options) {
+        const resp = await fetch(url, Object.assign({ credentials: "same-origin" }, options || {}));
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(data.detail || "Request failed (" + resp.status + ")");
+        }
+        return data;
+      }
+
+      function showChatView(convId, shipment, conversation, messages) {
+        activeConversationId = convId;
+        el("start-panel").classList.add("hidden");
+        el("chat-panel").classList.remove("hidden");
+        el("new-demo-btn").classList.remove("hidden");
+
+        const brand = (shipment && shipment.brand) || "Dellivery";
+        const awb = (shipment && shipment.awb) || "";
+        el("chat-subtitle").textContent = brand + (awb ? " • " + awb : "");
+
+        const container = el("chat-messages");
+        const shouldStickBottom =
+          container.scrollHeight - container.scrollTop - container.clientHeight < 60;
+        clearChildren(container);
+
+        (messages || []).forEach((msg) => {
+          const isCustomer = msg.sender === "customer";
+          const row = document.createElement("div");
+          row.className = "flex " + (isCustomer ? "justify-end" : "justify-start");
+
+          const bubble = document.createElement("div");
+          bubble.className =
+            "max-w-[82%] rounded-xl px-3.5 py-2 text-sm shadow-sm " +
+            (isCustomer
+              ? "bg-[#dcf8c6] text-slate-900 rounded-br-none"
+              : "bg-white text-slate-900 rounded-bl-none");
+
+          if (!isCustomer) {
+            const label = document.createElement("div");
+            label.className = "text-[10px] font-semibold uppercase text-emerald-800 mb-0.5";
+            label.textContent = msg.sender === "human_ops" ? "Ops Specialist" : "Dellivery Assistant";
+            bubble.appendChild(label);
+          }
+
+          const body = document.createElement("div");
+          body.className = "whitespace-pre-wrap break-words";
+          body.textContent = msg.text;
+
+          const ts = document.createElement("div");
+          ts.className = "text-[10px] text-slate-500 mt-1 text-right";
+          ts.textContent = formatTime(msg.created_at);
+
+          bubble.appendChild(body);
+          bubble.appendChild(ts);
+          row.appendChild(bubble);
+          container.appendChild(row);
+        });
+
+        if (shouldStickBottom || (messages && messages.length <= 2)) {
+          container.scrollTop = container.scrollHeight;
+        }
+
+        const state = conversation ? conversation.state : "opened";
+        const optedOut = Boolean(conversation && conversation.opted_out);
+        const closed = optedOut || CLOSED_STATES.has(state);
+        const notice = el("chat-status-notice");
+        const input = el("chat-input");
+        const sendBtn = el("chat-send-btn");
+
+        if (optedOut) {
+          notice.textContent = "You have opted out of notifications. Messaging is disabled.";
+          notice.classList.remove("hidden");
+          input.disabled = true;
+          sendBtn.disabled = true;
+        } else if (closed) {
+          notice.textContent = "This support session is closed (" + state + ").";
+          notice.classList.remove("hidden");
+          input.disabled = true;
+          sendBtn.disabled = true;
+        } else {
+          notice.classList.add("hidden");
+          input.disabled = false;
+          sendBtn.disabled = false;
+        }
+      }
+
+      async function loadConversation(convId) {
+        const data = await apiJson("/api/chat/" + encodeURIComponent(convId));
+        showChatView(convId, data.shipment, data.conversation, data.messages);
+      }
+
+      el("start-demo-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const errEl = el("start-error");
+        errEl.classList.add("hidden");
+        try {
+          const data = await apiJson("/api/chat/start", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              reason_code: el("demo-reason").value,
+              language: el("demo-language").value,
+              customer_name: el("demo-name").value.trim() || "Demo Customer",
+            }),
+          });
+          const nextUrl = new URL(window.location.href);
+          nextUrl.searchParams.set("conversation_id", data.conversation_id);
+          window.history.replaceState({}, "", nextUrl.toString());
+          await loadConversation(data.conversation_id);
+        } catch (err) {
+          errEl.textContent = err.message;
+          errEl.classList.remove("hidden");
+        }
+      });
+
+      el("chat-send-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        if (!activeConversationId) return;
+        const input = el("chat-input");
+        const text = input.value.trim();
+        if (!text) return;
+        input.value = "";
+        try {
+          await apiJson("/api/chat/" + encodeURIComponent(activeConversationId) + "/messages", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ text: text }),
+          });
+          await loadConversation(activeConversationId);
+        } catch (err) {
+          el("chat-status-notice").textContent = err.message;
+          el("chat-status-notice").classList.remove("hidden");
+        }
+      });
+
+      el("new-demo-btn").addEventListener("click", () => {
+        activeConversationId = null;
+        const nextUrl = new URL(window.location.href);
+        nextUrl.searchParams.delete("conversation_id");
+        window.history.replaceState({}, "", nextUrl.toString());
+        el("chat-panel").classList.add("hidden");
+        el("start-panel").classList.remove("hidden");
+        el("new-demo-btn").classList.add("hidden");
+        el("chat-subtitle").textContent = "WhatsApp Delivery Assistant";
+      });
+
+      setInterval(() => {
+        if (activeConversationId) {
+          loadConversation(activeConversationId).catch(() => {});
+        }
+      }, 3000);
+
+      const params = new URLSearchParams(window.location.search);
+      const initialConvId = params.get("conversation_id");
+      if (initialConvId) {
+        loadConversation(initialConvId).catch((err) => {
+          const errEl = el("start-error");
+          errEl.textContent = err.message;
+          errEl.classList.remove("hidden");
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

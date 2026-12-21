@@ -13,6 +13,17 @@ def _parse_bool(value: str | None, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _parse_int(value: str | None, default: int, *, minimum: int = 1) -> int:
+    """Parse positive integer environment variable values with safe fallback."""
+    if value is None or not value.strip():
+        return default
+    try:
+        parsed = int(value.strip())
+    except ValueError:
+        return default
+    return max(minimum, parsed)
+
+
 @dataclass(frozen=True)
 class Settings:
     """Runtime configuration loaded from environment variables."""
@@ -24,6 +35,14 @@ class Settings:
     database_url: str
     enable_eval_hooks: bool
     app_timezone: str
+    enable_poller: bool = False
+    poll_interval_seconds: int = 120
+    reminder_after_minutes: int = 30
+    escalate_after_minutes: int = 60
+    max_new_conversations_per_poll: int = 5
+    ops_username: str = "ops"
+    ops_password: str = ""
+    webhook_secret: str = ""
 
 
 def load_settings() -> Settings:
@@ -39,6 +58,22 @@ def load_settings() -> Settings:
         database_url=os.getenv("DATABASE_URL", "sqlite:///./ndr_rescue.db"),
         enable_eval_hooks=_parse_bool(os.getenv("ENABLE_EVAL_HOOKS"), default=False),
         app_timezone=os.getenv("APP_TIMEZONE", "Asia/Kolkata"),
+        enable_poller=_parse_bool(os.getenv("ENABLE_POLLER"), default=False),
+        poll_interval_seconds=_parse_int(
+            os.getenv("POLL_INTERVAL_SECONDS"), 120, minimum=5
+        ),
+        reminder_after_minutes=_parse_int(
+            os.getenv("REMINDER_AFTER_MINUTES"), 30, minimum=1
+        ),
+        escalate_after_minutes=_parse_int(
+            os.getenv("ESCALATE_AFTER_MINUTES"), 60, minimum=1
+        ),
+        max_new_conversations_per_poll=_parse_int(
+            os.getenv("MAX_NEW_CONVERSATIONS_PER_POLL"), 5, minimum=0
+        ),
+        ops_username=os.getenv("OPS_USERNAME", "ops"),
+        ops_password=os.getenv("OPS_PASSWORD", ""),
+        webhook_secret=os.getenv("WEBHOOK_SECRET", ""),
     )
 
 
