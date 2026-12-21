@@ -1,9 +1,10 @@
-"""Resilient async TMS client with priority rate limiting, backoff, and ledgered writes."""
+"""Resilient async TMS client with shared coordination, backoff, and ledgered writes."""
 
 import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
-from datetime import datetime
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import heapq
 import itertools
 import json
@@ -11,6 +12,7 @@ import logging
 import random
 import time
 from typing import Any
+import weakref
 
 import httpx
 from sqlalchemy.orm import Session, sessionmaker
@@ -46,8 +48,17 @@ class TMSPermanentError(TMSClientError):
         self.body = body
 
 
+class TMSUnexpectedResponseError(TMSClientError):
+    """Raised when TMS returns an unexpected non-2xx status such as 3xx."""
+
+    def __init__(self, status_code: int, message: str, body: Any = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.body = body
+
+
 class TMSAmbiguousWriteError(TMSClientError):
-    """Raised when a write exhausts retries without a confirmed outcome."""
+    """Raised when a write completes without a confirmed 2xx outcome."""
 
     def __init__(self, idempotency_key: str, message: str) -> None:
         super().__init__(message)
@@ -97,7 +108,7 @@ class _KeyRateLimiter:
                 async with self._state_lock:
                     now = self._clock_fn()
                     self._prune_locked(now)
-                    head_priority, head_seq, _ = self._waiters[0]
+                    _head_priority, head_seq, _ = self._waiters[0]
                     is_head = head_seq == my_seq
 
                     if is_head and len(self._timestamps) < self._max_requests:
@@ -163,6 +174,64 @@ class PriorityRateLimiter:
         await bucket.acquire(priority)
 
 
+class _SharedCoordinator:
+    """Process-wide (per event loop) rate-limiter and write-lock coordinator."""
+
+    def __init__(
+        self,
+        rate_limit_rpm: int,
+        rate_window_seconds: float,
+        clock_fn: Callable[[], float],
+        sleep_fn: Callable[[float], Awaitable[None]],
+    ) -> None:
+        self.rate_limiter = PriorityRateLimiter(
+            max_requests=rate_limit_rpm,
+            window_seconds=rate_window_seconds,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+        )
+        self.write_locks: dict[tuple[str, str], asyncio.Lock] = {}
+
+    def get_write_lock(self, api_key: str, awb: str) -> asyncio.Lock:
+        lock_key = (compute_api_key_fingerprint(api_key), awb)
+        lock = self.write_locks.get(lock_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self.write_locks[lock_key] = lock
+        return lock
+
+
+_LOOP_COORDINATORS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[tuple[int, float], _SharedCoordinator]
+] = weakref.WeakKeyDictionary()
+
+
+def _get_shared_coordinator(
+    rate_limit_rpm: int,
+    rate_window_seconds: float,
+    clock_fn: Callable[[], float],
+    sleep_fn: Callable[[float], Awaitable[None]],
+) -> _SharedCoordinator:
+    """Return the shared coordinator for the active event loop and rate config."""
+    loop = asyncio.get_running_loop()
+    loop_map = _LOOP_COORDINATORS.get(loop)
+    if loop_map is None:
+        loop_map = {}
+        _LOOP_COORDINATORS[loop] = loop_map
+
+    config_key = (rate_limit_rpm, float(rate_window_seconds))
+    coordinator = loop_map.get(config_key)
+    if coordinator is None:
+        coordinator = _SharedCoordinator(
+            rate_limit_rpm=rate_limit_rpm,
+            rate_window_seconds=rate_window_seconds,
+            clock_fn=clock_fn,
+            sleep_fn=sleep_fn,
+        )
+        loop_map[config_key] = coordinator
+    return coordinator
+
+
 def _safe_parse_json(response: httpx.Response) -> Any:
     try:
         return response.json()
@@ -174,10 +243,17 @@ def _parse_retry_after(header_value: str | None, max_wait: float | None) -> floa
     if not header_value:
         wait = 1.0
     else:
+        raw = header_value.strip()
         try:
-            wait = max(0.0, float(header_value.strip()))
+            wait = max(0.0, float(raw))
         except ValueError:
-            wait = 1.0
+            try:
+                target_dt = parsedate_to_datetime(raw)
+                if target_dt.tzinfo is None:
+                    target_dt = target_dt.replace(tzinfo=timezone.utc)
+                wait = max(0.0, (target_dt - datetime.now(timezone.utc)).total_seconds())
+            except (TypeError, ValueError):
+                wait = 1.0
     if max_wait is not None:
         wait = min(wait, max_wait)
     return wait
@@ -196,7 +272,7 @@ class TMSClient:
         rate_window_seconds: float = 60.0,
         max_retries: int = 4,
         base_backoff_seconds: float = 0.5,
-        max_retry_after_seconds: float | None = 60.0,
+        max_retry_after_seconds: float | None = None,
         timeout_seconds: float = 15.0,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -205,18 +281,14 @@ class TMSClient:
         self._base_url = (base_url or settings.tms_base_url).rstrip("/")
         self._default_api_key = settings.tms_api_key if api_key is None else api_key
         self._session_factory = session_factory
+        self._rate_limit_rpm = rate_limit_rpm
+        self._rate_window_seconds = rate_window_seconds
         self._max_retries = max_retries
         self._base_backoff_seconds = base_backoff_seconds
         self._max_retry_after_seconds = max_retry_after_seconds
         self._sleep_fn = sleep_fn
+        self._clock_fn = clock_fn
         self._jitter_fn = jitter_fn or (lambda cap: random.uniform(0.0, cap * 0.25))
-        self._rate_limiter = PriorityRateLimiter(
-            max_requests=rate_limit_rpm,
-            window_seconds=rate_window_seconds,
-            clock_fn=clock_fn,
-            sleep_fn=sleep_fn,
-        )
-        self._write_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             timeout=timeout_seconds,
@@ -239,13 +311,13 @@ class TMSClient:
             raise ValueError("TMS API key is required.")
         return resolved
 
-    def _get_write_lock(self, api_key: str, awb: str) -> asyncio.Lock:
-        lock_key = (compute_api_key_fingerprint(api_key), awb)
-        lock = self._write_locks.get(lock_key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._write_locks[lock_key] = lock
-        return lock
+    def _coordinator(self) -> _SharedCoordinator:
+        return _get_shared_coordinator(
+            rate_limit_rpm=self._rate_limit_rpm,
+            rate_window_seconds=self._rate_window_seconds,
+            clock_fn=self._clock_fn,
+            sleep_fn=self._sleep_fn,
+        )
 
     async def _request_with_retry(
         self,
@@ -266,10 +338,11 @@ class TMSClient:
             headers.update(extra_headers)
 
         rate_key = api_key or "__anonymous__"
+        coordinator = self._coordinator()
         last_error_msg = "Unknown TMS transport error"
 
         for attempt in range(self._max_retries + 1):
-            await self._rate_limiter.acquire(rate_key, priority)
+            await coordinator.rate_limiter.acquire(rate_key, priority)
             if on_attempt is not None:
                 on_attempt()
 
@@ -342,7 +415,18 @@ class TMSClient:
                     body=body,
                 )
 
-            return response
+            if 200 <= response.status_code < 300:
+                return response
+
+            body = _safe_parse_json(response)
+            raise TMSUnexpectedResponseError(
+                status_code=response.status_code,
+                message=(
+                    f"TMS {method} {path} returned unexpected non-2xx HTTP "
+                    f"{response.status_code}"
+                ),
+                body=body,
+            )
 
         raise TMSClientError(last_error_msg)
 
@@ -357,7 +441,7 @@ class TMSClient:
         ndr_id: str | None = None,
     ) -> dict[str, Any]:
         resolved_key = self._resolve_api_key(api_key)
-        lock = self._get_write_lock(resolved_key, awb)
+        lock = self._coordinator().get_write_lock(resolved_key, awb)
 
         async with lock:
             with self._session_factory() as session:
@@ -418,6 +502,13 @@ class TMSClient:
                         f"under Idempotency-Key {idempotency_key}: {exc}"
                     ),
                 ) from exc
+
+            if not (200 <= response.status_code < 300):
+                raise TMSUnexpectedResponseError(
+                    status_code=response.status_code,
+                    message=f"Unexpected non-2xx write status {response.status_code}",
+                    body=_safe_parse_json(response),
+                )
 
             parsed_body = _safe_parse_json(response)
             with self._session_factory() as ok_session:
@@ -575,8 +666,16 @@ class TMSClient:
         api_key: str | None = None,
         ndr_id: str | None = None,
     ) -> dict[str, Any]:
-        """Validate pincode locally and idempotently update delivery address."""
+        """Validate pincode format and serviceability, then idempotently update address."""
         clean_pincode = validate_pincode(pincode)
+        pincode_info = await self.check_pincode(clean_pincode, api_key=api_key)
+        if not pincode_info.get("valid", False) or not pincode_info.get(
+            "serviceable", False
+        ):
+            raise ValueError(
+                f"Pincode {clean_pincode} is invalid or not serviceable."
+            )
+
         return await self._execute_ledgered_write(
             awb=awb,
             intent_type="address",

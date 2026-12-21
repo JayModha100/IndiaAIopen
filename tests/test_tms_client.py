@@ -11,7 +11,12 @@ import pytest
 
 from app.db import create_db_engine, create_session_factory, init_db
 from app.ledger import WritebackEntry
-from app.tms_client import TMSAmbiguousWriteError, TMSClient, TMSPermanentError
+from app.tms_client import (
+    TMSAmbiguousWriteError,
+    TMSClient,
+    TMSPermanentError,
+    TMSUnexpectedResponseError,
+)
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -384,11 +389,13 @@ def test_invalid_sunday_date_raises_with_zero_http_requests(tmp_path: Path) -> N
 
 def test_4xx_non_429_does_not_retry_and_marks_failed_permanent(tmp_path: Path) -> None:
     SessionFactory, eng = _setup_db(tmp_path)
-    calls = [0]
+    calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        calls[0] += 1
-        return httpx.Response(422, json={"error": {"code": "NOT_SERVICEABLE"}})
+        calls.append(f"{request.method} {request.url.path}")
+        if request.method == "GET" and request.url.path.startswith("/v1/pincodes/"):
+            return httpx.Response(200, json={"pincode": "400013", "valid": True, "serviceable": True})
+        return httpx.Response(422, json={"error": {"code": "INVALID_ADDRESS"}})
 
     async def run() -> None:
         async with TMSClient(
@@ -399,17 +406,193 @@ def test_4xx_non_429_does_not_retry_and_marks_failed_permanent(tmp_path: Path) -
         ) as client:
             with pytest.raises(TMSPermanentError) as exc_info:
                 await client.update_address(
-                    "AWB1", "Line 1", "Landmark", "Delhi", "110001"
+                    "AWB1", "Line 1", "Landmark", "Mumbai", "400013"
                 )
             assert exc_info.value.status_code == 422
 
     try:
         asyncio.run(run())
-        assert calls[0] == 1
+        assert calls == ["GET /v1/pincodes/400013", "POST /v1/shipments/AWB1/address"]
         with SessionFactory() as s:
             row = s.query(WritebackEntry).one()
             assert row.status == "failed_permanent"
             assert row.response_status == 422
+    finally:
+        eng.dispose()
+
+
+def test_update_address_rejects_non_serviceable_or_invalid_pincode_before_write(
+    tmp_path: Path,
+) -> None:
+    SessionFactory, eng = _setup_db(tmp_path)
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(f"{request.method} {request.url.path}")
+        if request.url.path == "/v1/pincodes/110001":
+            return httpx.Response(
+                200, json={"pincode": "110001", "valid": True, "serviceable": False}
+            )
+        if request.url.path == "/v1/pincodes/999999":
+            return httpx.Response(
+                200, json={"pincode": "999999", "valid": False, "serviceable": False}
+            )
+        return httpx.Response(200, json={"status": "ADDRESS_UPDATED"})
+
+    async def run() -> None:
+        async with TMSClient(
+            base_url="https://tms.example",
+            api_key="key-1",
+            session_factory=SessionFactory,
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            with pytest.raises(ValueError, match="6 digits"):
+                await client.update_address("AWB1", "Line 1", "Near", "Delhi", "12345")
+            with pytest.raises(ValueError, match="not serviceable"):
+                await client.update_address("AWB1", "Line 1", "Near", "Delhi", "110001")
+            with pytest.raises(ValueError, match="invalid or not serviceable"):
+                await client.update_address("AWB1", "Line 1", "Near", "Unknown", "999999")
+
+    try:
+        asyncio.run(run())
+        assert calls == ["GET /v1/pincodes/110001", "GET /v1/pincodes/999999"]
+        assert not any(c.startswith("POST ") for c in calls)
+        with SessionFactory() as s:
+            assert s.query(WritebackEntry).count() == 0
+    finally:
+        eng.dispose()
+
+
+def test_retry_after_90_honors_full_delay_without_truncation(tmp_path: Path) -> None:
+    SessionFactory, eng = _setup_db(tmp_path)
+    clock = [0.0]
+    sleeps: list[float] = []
+    calls = [0]
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls[0] += 1
+        if calls[0] == 1:
+            return httpx.Response(429, headers={"Retry-After": "90"})
+        return httpx.Response(200, json={"awb": "AWB1", "status": "NDR"})
+
+    async def run() -> None:
+        async with TMSClient(
+            base_url="https://tms.example",
+            api_key="key-1",
+            session_factory=SessionFactory,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=fake_sleep,
+            clock_fn=lambda: clock[0],
+        ) as client:
+            res = await client.get_shipment("AWB1")
+            assert res["awb"] == "AWB1"
+
+    try:
+        asyncio.run(run())
+        assert calls[0] == 2
+        assert sleeps == [90.0]
+        assert clock[0] == 90.0
+    finally:
+        eng.dispose()
+
+
+def test_3xx_response_does_not_mark_ledger_succeeded(tmp_path: Path) -> None:
+    SessionFactory, eng = _setup_db(tmp_path)
+    now_ist = datetime(2026, 12, 21, 10, 0, tzinfo=IST)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "https://tms.example/login"})
+
+    async def run() -> None:
+        async with TMSClient(
+            base_url="https://tms.example",
+            api_key="key-1",
+            session_factory=SessionFactory,
+            transport=httpx.MockTransport(handler),
+        ) as client:
+            with pytest.raises(TMSUnexpectedResponseError) as read_exc:
+                await client.get_shipment("AWB_302")
+            assert read_exc.value.status_code == 302
+
+            with pytest.raises(TMSAmbiguousWriteError) as exc_info:
+                await client.schedule_reattempt(
+                    "AWB_302", "2026-12-22", "morning", now_ist=now_ist
+                )
+
+            with SessionFactory() as s:
+                row = s.query(WritebackEntry).filter_by(awb="AWB_302").one()
+                assert row.status == "ambiguous"
+                assert row.idempotency_key == exc_info.value.idempotency_key
+
+    try:
+        asyncio.run(run())
+    finally:
+        eng.dispose()
+
+
+def test_cross_client_shared_rate_limiter_and_write_lock(tmp_path: Path) -> None:
+    SessionFactory, eng = _setup_db(tmp_path)
+    now_ist = datetime(2026, 12, 21, 10, 0, tzinfo=IST)
+    clock = [0.0]
+    sleeps: list[float] = []
+    post_calls = [0]
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    class SlowWriteTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                post_calls[0] += 1
+                await asyncio.sleep(0.02)
+                return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED"})
+            return httpx.Response(200, json={"awb": "AWB_X"})
+
+    async def run() -> None:
+        c1 = TMSClient(
+            base_url="https://tms.example",
+            api_key="shared-tenant",
+            session_factory=SessionFactory,
+            transport=SlowWriteTransport(),
+            rate_limit_rpm=2,
+            rate_window_seconds=60.0,
+            sleep_fn=fake_sleep,
+            clock_fn=lambda: clock[0],
+        )
+        c2 = TMSClient(
+            base_url="https://tms.example",
+            api_key="shared-tenant",
+            session_factory=SessionFactory,
+            transport=SlowWriteTransport(),
+            rate_limit_rpm=2,
+            rate_window_seconds=60.0,
+            sleep_fn=fake_sleep,
+            clock_fn=lambda: clock[0],
+        )
+        async with c1, c2:
+            # 1) Concurrent identical writes across two distinct client instances
+            r1, r2 = await asyncio.gather(
+                c1.schedule_reattempt("AWB_X", "2026-12-22", "morning", now_ist=now_ist),
+                c2.schedule_reattempt("AWB_X", "2026-12-22", "morning", now_ist=now_ist),
+            )
+            assert r1 == r2 == {"status": "REATTEMPT_SCHEDULED"}
+
+            # 2) Budget is 2 rpm: 1 slot used by the write above + 1 read = 2 slots;
+            # next read via c2 must wait for the shared 60s window!
+            await c1.get_shipment("AWB_X")
+            await c2.get_shipment("AWB_X")
+
+    try:
+        asyncio.run(run())
+        assert post_calls[0] == 1
+        assert sleeps == [60.0]
+        with SessionFactory() as s:
+            assert s.query(WritebackEntry).filter_by(awb="AWB_X").count() == 1
     finally:
         eng.dispose()
 

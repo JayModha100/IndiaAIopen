@@ -12,6 +12,10 @@ from app.config import settings
 
 IST = ZoneInfo("Asia/Kolkata")
 
+_SAFE_MUTATION_FIELDS = ("awb", "status", "next_attempt", "payment_mode", "opted_out", "error")
+_SAFE_TIMELINE_DETAIL_EVENTS = frozenset({"DELIVERY_FAILED", "REATTEMPT_SCHEDULED"})
+_SAFE_PINCODE_FIELDS = ("pincode", "valid", "serviceable", "error")
+
 
 def _next_valid_ist_date() -> str:
     """Return tomorrow (or next non-Sunday within +3 days) in IST as YYYY-MM-DD."""
@@ -28,9 +32,47 @@ def _past_slot_for_today(now_ist: datetime) -> tuple[str, str]:
     today_str = now_ist.date().isoformat()
     if now_ist.hour >= 16:
         return today_str, "afternoon"
-    if now_ist.hour >= 12:
-        return today_str, "morning"
     return today_str, "morning"
+
+
+def _sanitize_mutation_response(resp: httpx.Response) -> str:
+    """Allowlist only non-PII fields from a mutation response."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return json.dumps({"non_json_status": resp.status_code})
+    if not isinstance(data, dict):
+        return json.dumps({"unexpected_type": type(data).__name__})
+    sanitized = {k: data[k] for k in _SAFE_MUTATION_FIELDS if k in data}
+    return json.dumps(sanitized, separators=(",", ":"))
+
+
+def _sanitize_timeline(timeline: object) -> list[dict]:
+    """Allowlist only non-PII timeline fields (no customer address/phone)."""
+    if not isinstance(timeline, list):
+        return []
+    sanitized: list[dict] = []
+    for item in timeline:
+        if not isinstance(item, dict):
+            continue
+        event_name = item.get("event")
+        entry = {"at": item.get("at"), "event": event_name}
+        if event_name in _SAFE_TIMELINE_DETAIL_EVENTS and "detail" in item:
+            entry["detail"] = item["detail"]
+        sanitized.append(entry)
+    return sanitized
+
+
+def _sanitize_pincode_response(resp: httpx.Response) -> str:
+    """Allowlist only non-PII fields from a pincode serviceability response."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return json.dumps({"non_json_status": resp.status_code})
+    if not isinstance(data, dict):
+        return json.dumps({"unexpected_type": type(data).__name__})
+    sanitized = {k: data[k] for k in _SAFE_PINCODE_FIELDS if k in data}
+    return json.dumps(sanitized, separators=(",", ":"))
 
 
 def _request_setup_with_retry(
@@ -65,14 +107,14 @@ def _create_fresh_ndr(client: httpx.Client, auth_headers: dict[str, str], label:
     return resp.json()["awb"]
 
 
-def _get_timeline_count(
+def _get_sanitized_timeline(
     client: httpx.Client, auth_headers: dict[str, str], awb: str
 ) -> tuple[int, int, list[dict]]:
     resp = _request_setup_with_retry(
         client, "GET", f"/v1/shipments/{awb}", headers=auth_headers
     )
     data = resp.json()
-    timeline = data.get("timeline", [])
+    timeline = _sanitize_timeline(data.get("timeline", []))
     return resp.status_code, len(timeline), timeline
 
 
@@ -113,15 +155,17 @@ def main() -> None:
             headers={**auth_headers, "Idempotency-Key": key_a},
             json=body_a,
         )
-        print(f"Call 1: HTTP {r_a1.status_code} | {r_a1.text}")
+        print(f"Call 1: HTTP {r_a1.status_code} | {_sanitize_mutation_response(r_a1)}")
         r_a2 = client.post(
             f"/v1/shipments/{awb_a}/reattempt",
             headers={**auth_headers, "Idempotency-Key": key_a},
             json=body_a,
         )
-        print(f"Call 2: HTTP {r_a2.status_code} | {r_a2.text}")
-        s_a, cnt_a, tl_a = _get_timeline_count(client, auth_headers, awb_a)
-        print(f"GET /v1/shipments/{awb_a}: HTTP {s_a} | timeline_count={cnt_a} | timeline={json.dumps(tl_a)}")
+        print(f"Call 2: HTTP {r_a2.status_code} | {_sanitize_mutation_response(r_a2)}")
+        s_a, cnt_a, tl_a = _get_sanitized_timeline(client, auth_headers, awb_a)
+        print(
+            f"GET /v1/shipments/{awb_a}: HTTP {s_a} | timeline_count={cnt_a} | timeline={json.dumps(tl_a)}"
+        )
 
         # Probe B: Same Idempotency-Key + different body on a fresh NDR
         awb_b = _create_fresh_ndr(client, auth_headers, "B")
@@ -134,15 +178,21 @@ def main() -> None:
             headers={**auth_headers, "Idempotency-Key": key_b},
             json=body_b1,
         )
-        print(f"Call 1 (slot=morning): HTTP {r_b1.status_code} | {r_b1.text}")
+        print(
+            f"Call 1 (slot=morning): HTTP {r_b1.status_code} | {_sanitize_mutation_response(r_b1)}"
+        )
         r_b2 = client.post(
             f"/v1/shipments/{awb_b}/reattempt",
             headers={**auth_headers, "Idempotency-Key": key_b},
             json=body_b2,
         )
-        print(f"Call 2 (slot=evening): HTTP {r_b2.status_code} | {r_b2.text}")
-        s_b, cnt_b, tl_b = _get_timeline_count(client, auth_headers, awb_b)
-        print(f"GET /v1/shipments/{awb_b}: HTTP {s_b} | timeline_count={cnt_b} | timeline={json.dumps(tl_b)}")
+        print(
+            f"Call 2 (slot=evening): HTTP {r_b2.status_code} | {_sanitize_mutation_response(r_b2)}"
+        )
+        s_b, cnt_b, tl_b = _get_sanitized_timeline(client, auth_headers, awb_b)
+        print(
+            f"GET /v1/shipments/{awb_b}: HTTP {s_b} | timeline_count={cnt_b} | timeline={json.dumps(tl_b)}"
+        )
 
         # Probe C: Re-attempt for IST today with a slot that has already passed
         awb_c = _create_fresh_ndr(client, auth_headers, "C")
@@ -157,7 +207,7 @@ def main() -> None:
             headers={**auth_headers, "Idempotency-Key": key_c},
             json=body_c,
         )
-        print(f"Call 1: HTTP {r_c.status_code} | {r_c.text}")
+        print(f"Call 1: HTTP {r_c.status_code} | {_sanitize_mutation_response(r_c)}")
 
         # Probe D: Pincode responses for serviceable, non-serviceable, and unknown pincodes
         print("\n=== Probe D (Pincode Serviceability Responses) ===")
@@ -169,7 +219,7 @@ def main() -> None:
             r_pin = _request_setup_with_retry(
                 client, "GET", f"/v1/pincodes/{pin}", headers=auth_headers
             )
-            print(f"{label}: HTTP {r_pin.status_code} | {r_pin.text}")
+            print(f"{label}: HTTP {r_pin.status_code} | {_sanitize_pincode_response(r_pin)}")
 
 
 if __name__ == "__main__":
