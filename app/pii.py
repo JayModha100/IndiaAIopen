@@ -67,7 +67,7 @@ _ADDR_STRUCT_RE = re.compile(
     r"floor|apt|apartment|apartments|building|tower|society|enclave|vihar|road|rd\.?|marg|"
     r"gali|chowk|layout|extension|extn|park|residency|heights|villa|kunj|bagh)\b"
     r"|\b[a-zA-Z]-\d+\b"
-    r"|\b\d{1,4}[/-][a-zA-Z0-9]+\b"
+    r"|\b\d{1,4}/[a-zA-Z0-9]+\b"
     r"|पता|मकान|फ्लैट|प्लॉट|गली|सड़क|सेक्टर|कॉलोनी|नगर|लेन"
     r"|முகவரி|வீடு|பிளாட்|தெரு|காலனி|நகர்"
     r")",
@@ -247,12 +247,15 @@ def _is_confident_line1(candidate: str) -> bool:
         return False
     if _ADDR_STRUCT_RE.search(candidate):
         return True
-    # Comma-separated multi-part address or multi-word with street number
-    has_digit = bool(re.search(r"\d", candidate))
+    # Numeric street/house number (excluding ISO dates and percentages) without delivery-slot prose
+    scrubbed = re.sub(r"\b\d{4}-\d{2}-\d{2}\b|\b\d+%", "", candidate)
+    has_house_num = bool(re.search(r"\b\d{1,4}[a-zA-Z]?\b", scrubbed))
     words = [w for w in re.split(r"[\s,]+", candidate) if w]
-    if has_digit and len(words) >= 2:
-        return True
-    if "," in candidate and len(words) >= 3:
+    if has_house_num and len(words) >= 2 and not re.search(
+        r"\b(?:morning|afternoon|evening|subah|dopahar|shaam|sham|today|tomorrow|kal|parso|discount|refund|upi)\b",
+        candidate,
+        re.IGNORECASE,
+    ):
         return True
     return False
 
