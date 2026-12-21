@@ -117,7 +117,7 @@ def is_phone_opted_out(
     *,
     tenant_fingerprint: str | None = None,
 ) -> bool:
-    """Return True if phone has opted out within the same tenant."""
+    """Return True if phone is durably opted out within the same tenant."""
     norm = _normalize_phone(phone)
     if not norm:
         return False
@@ -136,35 +136,7 @@ def is_phone_opted_out(
         )
         .first()
     )
-    if durable is not None:
-        return True
-
-    candidates = (
-        session.query(Shipment)
-        .filter(
-            Shipment.tenant_fingerprint == tenant_fp,
-            Shipment.customer_phone.is_not(None),
-        )
-        .all()
-    )
-    matching_awbs = [
-        s.awb for s in candidates if _normalize_phone(s.customer_phone) == norm
-    ]
-    if not matching_awbs:
-        return False
-
-    if any(s.status == "opted_out" for s in candidates if s.awb in matching_awbs):
-        return True
-
-    opted_conv = (
-        session.query(Conversation)
-        .filter(
-            Conversation.awb.in_(matching_awbs),
-            Conversation.opted_out.is_(True),
-        )
-        .first()
-    )
-    return opted_conv is not None
+    return durable is not None
 
 
 def append_timeline_event(

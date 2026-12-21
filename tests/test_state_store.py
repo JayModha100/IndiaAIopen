@@ -383,7 +383,7 @@ def test_stop_persists_phone_opt_out_across_shipment_phone_change(tmp_path: Path
             conv = create_conversation(s, "DLV_STOP1", eval_tms_api_key="tenant-A")
             close_conversation(s, conv.id, "opted_out", outcome_action="opt_out")
 
-            # Mutate Shipment.customer_phone on the original shipment
+            # Mutate Shipment.customer_phone on the opted-out shipment to Phone B
             upsert_shipment_from_ndr(
                 s,
                 _sample_ndr("DLV_STOP1", attempt_no=2, phone="9111111111"),
@@ -393,17 +393,31 @@ def test_stop_persists_phone_opt_out_across_shipment_phone_change(tmp_path: Path
             assert ship1 is not None
             assert ship1.customer_phone == "9111111111"
             assert ship1.status == "opted_out"
+            with pytest.raises(CustomerOptedOutError):
+                create_conversation(s, "DLV_STOP1")
 
-            # Original number remains durably opted out for this tenant
+            # Phone A remains durably opted out; Phone B and other tenants are NOT suppressed
             assert is_phone_opted_out(s, "9876543210", tenant_api_key="tenant-A") is True
+            assert is_phone_opted_out(s, "9111111111", tenant_api_key="tenant-A") is False
+            assert is_phone_opted_out(s, "9876543210", tenant_api_key="tenant-B") is False
 
-            # New AWB with original number in same tenant must still be blocked
-            ship2 = upsert_shipment_from_ndr(
+            # New AWB for Phone B in tenant-A must be open and eligible for outreach
+            ship_b = upsert_shipment_from_ndr(
+                s,
+                _sample_ndr("DLV_NEW_B", phone="9111111111"),
+                tenant_api_key="tenant-A",
+            )
+            assert ship_b.status == "open"
+            conv_b = create_conversation(s, "DLV_NEW_B")
+            assert conv_b.awb == "DLV_NEW_B"
+
+            # New AWB for Phone A in tenant-A must still be blocked
+            ship_a2 = upsert_shipment_from_ndr(
                 s,
                 _sample_ndr("DLV_STOP2", phone="+91 98765 43210"),
                 tenant_api_key="tenant-A",
             )
-            assert ship2.status == "opted_out"
+            assert ship_a2.status == "opted_out"
             with pytest.raises(CustomerOptedOutError):
                 create_conversation(s, "DLV_STOP2")
     finally:
