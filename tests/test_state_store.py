@@ -10,12 +10,14 @@ from app.db import create_db_engine, create_session_factory, init_db
 from app.models import Conversation, Shipment
 from app.state_store import (
     CustomerOptedOutError,
+    TenantMismatchError,
     add_message,
     append_timeline_event,
     close_conversation,
     create_conversation,
     get_ops_metrics,
     get_shipment_timeline,
+    is_phone_opted_out,
     mark_shipment_address_corrected,
     serialize_conversation,
     upsert_shipment_from_ndr,
@@ -292,5 +294,117 @@ def test_ops_metrics_uses_agent_messages_resolved_statuses_and_attempted_at(
                 "closed_abusive": 0,
                 "median_time_to_resolve_seconds": 1200.0,
             }
+    finally:
+        eng.dispose()
+
+
+def test_cross_tenant_upsert_and_conversation_rejected_before_mutation(
+    tmp_path: Path,
+) -> None:
+    SessionFactory, eng = _setup_db(tmp_path)
+    try:
+        with SessionFactory() as s:
+            ship_a = upsert_shipment_from_ndr(
+                s,
+                _sample_ndr("DLV_TENANT", phone="9876543210"),
+                tenant_api_key="tenant-A-key",
+            )
+            orig_fp = ship_a.tenant_fingerprint
+
+            with pytest.raises(TenantMismatchError):
+                upsert_shipment_from_ndr(
+                    s,
+                    _sample_ndr("DLV_TENANT", attempt_no=2, phone="9999999999"),
+                    tenant_api_key="tenant-B-key",
+                )
+
+            with pytest.raises(TenantMismatchError):
+                create_conversation(s, "DLV_TENANT", eval_tms_api_key="tenant-B-key")
+
+            refreshed = s.get(Shipment, "DLV_TENANT")
+            assert refreshed is not None
+            assert refreshed.tenant_fingerprint == orig_fp
+            assert refreshed.customer_phone == "9876543210"
+            assert refreshed.attempt_no == 1
+    finally:
+        eng.dispose()
+
+
+def test_stale_attempt_does_not_overwrite_shipment_metadata(tmp_path: Path) -> None:
+    SessionFactory, eng = _setup_db(tmp_path)
+    try:
+        with SessionFactory() as s:
+            upsert_shipment_from_ndr(
+                s,
+                _sample_ndr(
+                    "DLV_STALE",
+                    attempt_no=2,
+                    attempted_at="2026-12-21T12:00:00Z",
+                    phone="9876500002",
+                    reason_code="FUTURE_DELIVERY_REQUESTED",
+                    line1="Attempt 2 Address",
+                ),
+            )
+
+            # Stale attempt 1 arrives later: must be ignored without mutating any field
+            res = upsert_shipment_from_ndr(
+                s,
+                {
+                    **_sample_ndr(
+                        "DLV_STALE",
+                        attempt_no=1,
+                        attempted_at="2026-12-21T08:00:00Z",
+                        phone="9876500001",
+                        reason_code="ADDRESS_ISSUE",
+                        line1="Attempt 1 Stale Address",
+                    ),
+                    "ndr_id": "NDR-STALE-OLD",
+                },
+            )
+            assert res.attempt_no == 2
+            assert res.ndr_id == "NDR-DLV_STALE"
+            assert res.reason_code == "FUTURE_DELIVERY_REQUESTED"
+            assert res.customer_phone == "9876500002"
+            assert res.address_line1 == "Attempt 2 Address"
+            assert res.attempted_at == "2026-12-21T12:00:00Z"
+    finally:
+        eng.dispose()
+
+
+def test_stop_persists_phone_opt_out_across_shipment_phone_change(tmp_path: Path) -> None:
+    SessionFactory, eng = _setup_db(tmp_path)
+    try:
+        with SessionFactory() as s:
+            upsert_shipment_from_ndr(
+                s,
+                _sample_ndr("DLV_STOP1", attempt_no=1, phone="9876543210"),
+                tenant_api_key="tenant-A",
+            )
+            conv = create_conversation(s, "DLV_STOP1", eval_tms_api_key="tenant-A")
+            close_conversation(s, conv.id, "opted_out", outcome_action="opt_out")
+
+            # Mutate Shipment.customer_phone on the original shipment
+            upsert_shipment_from_ndr(
+                s,
+                _sample_ndr("DLV_STOP1", attempt_no=2, phone="9111111111"),
+                tenant_api_key="tenant-A",
+            )
+            ship1 = s.get(Shipment, "DLV_STOP1")
+            assert ship1 is not None
+            assert ship1.customer_phone == "9111111111"
+            assert ship1.status == "opted_out"
+
+            # Original number remains durably opted out for this tenant
+            assert is_phone_opted_out(s, "9876543210", tenant_api_key="tenant-A") is True
+
+            # New AWB with original number in same tenant must still be blocked
+            ship2 = upsert_shipment_from_ndr(
+                s,
+                _sample_ndr("DLV_STOP2", phone="+91 98765 43210"),
+                tenant_api_key="tenant-A",
+            )
+            assert ship2.status == "opted_out"
+            with pytest.raises(CustomerOptedOutError):
+                create_conversation(s, "DLV_STOP2")
     finally:
         eng.dispose()

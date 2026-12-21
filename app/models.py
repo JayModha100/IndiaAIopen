@@ -3,7 +3,16 @@
 from datetime import datetime, timezone
 import uuid
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -127,5 +136,27 @@ class TimelineEvent(Base):
     summary: Mapped[str] = mapped_column(Text, nullable=False)
     metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class PhoneOptOut(Base):
+    """Durable, tenant-scoped phone opt-out registry independent of mutable shipment rows."""
+
+    __tablename__ = "phone_opt_outs"
+    __table_args__ = (
+        UniqueConstraint(
+            "tenant_fingerprint", "normalized_phone", name="uq_phone_opt_outs_tenant_phone"
+        ),
+        Index("ix_phone_opt_outs_tenant_phone", "tenant_fingerprint", "normalized_phone"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_fingerprint: Mapped[str] = mapped_column(
+        String(64), nullable=False, default=""
+    )
+    normalized_phone: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_awb: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    opted_out_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )

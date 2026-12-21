@@ -8,7 +8,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.ledger import compute_api_key_fingerprint
-from app.models import Conversation, Message, Shipment, TimelineEvent
+from app.models import Conversation, Message, PhoneOptOut, Shipment, TimelineEvent
 from app.pii import redact_pii, sanitize_metadata
 
 RESOLVED_SHIPMENT_STATUSES: frozenset[str] = frozenset(
@@ -21,6 +21,10 @@ CLOSED_CONVERSATION_STATES: frozenset[str] = frozenset(
 
 class CustomerOptedOutError(RuntimeError):
     """Raised when attempting to converse with or message an opted-out phone."""
+
+
+class TenantMismatchError(ValueError):
+    """Raised when a different tenant attempts to access or mutate an existing AWB."""
 
 
 def _utcnow() -> datetime:
@@ -63,6 +67,49 @@ def _known_pii_for_shipment(shipment: Shipment | None) -> tuple[list[str], list[
     return phones, addresses
 
 
+def record_phone_opt_out(
+    session: Session,
+    phone: str | None,
+    tenant_api_key: str = "",
+    *,
+    tenant_fingerprint: str | None = None,
+    source_awb: str | None = None,
+    commit: bool = True,
+) -> PhoneOptOut | None:
+    """Persist normalized opted-out phone permanently, scoped by tenant."""
+    norm = _normalize_phone(phone)
+    if not norm:
+        return None
+
+    tenant_fp = (
+        tenant_fingerprint
+        if tenant_fingerprint is not None
+        else (compute_api_key_fingerprint(tenant_api_key) if tenant_api_key else "")
+    )
+    existing = (
+        session.query(PhoneOptOut)
+        .filter(
+            PhoneOptOut.tenant_fingerprint == tenant_fp,
+            PhoneOptOut.normalized_phone == norm,
+        )
+        .first()
+    )
+    if existing is not None:
+        return existing
+
+    record = PhoneOptOut(
+        tenant_fingerprint=tenant_fp,
+        normalized_phone=norm,
+        source_awb=source_awb,
+        opted_out_at=_utcnow(),
+    )
+    session.add(record)
+    if commit:
+        session.commit()
+        session.refresh(record)
+    return record
+
+
 def is_phone_opted_out(
     session: Session,
     phone: str | None,
@@ -80,6 +127,17 @@ def is_phone_opted_out(
         if tenant_fingerprint is not None
         else (compute_api_key_fingerprint(tenant_api_key) if tenant_api_key else "")
     )
+
+    durable = (
+        session.query(PhoneOptOut)
+        .filter(
+            PhoneOptOut.tenant_fingerprint == tenant_fp,
+            PhoneOptOut.normalized_phone == norm,
+        )
+        .first()
+    )
+    if durable is not None:
+        return True
 
     candidates = (
         session.query(Shipment)
@@ -224,7 +282,15 @@ def upsert_shipment_from_ndr(
         )
         return shipment
 
-    # Existing shipment: update non-protected NDR metadata
+    # Existing shipment: enforce tenant ownership and ignore stale attempts
+    if existing.tenant_fingerprint != tenant_fp:
+        raise TenantMismatchError(
+            f"Shipment AWB {awb} belongs to a different tenant."
+        )
+
+    if attempt_no < existing.attempt_no:
+        return existing
+
     prior_attempt_no = existing.attempt_no
     existing.ndr_id = ndr_payload.get("ndr_id") or existing.ndr_id
     existing.brand = ndr_payload.get("brand") or existing.brand
@@ -311,6 +377,15 @@ def create_conversation(
     shipment = session.get(Shipment, awb)
     if shipment is None:
         raise ValueError(f"Shipment {awb} not found.")
+
+    if (
+        eval_tms_api_key
+        and shipment.tenant_fingerprint
+        and compute_api_key_fingerprint(eval_tms_api_key) != shipment.tenant_fingerprint
+    ):
+        raise TenantMismatchError(
+            f"Shipment AWB {awb} belongs to a different tenant."
+        )
 
     tenant_fp = shipment.tenant_fingerprint or (
         compute_api_key_fingerprint(eval_tms_api_key) if eval_tms_api_key else ""
@@ -424,10 +499,19 @@ def close_conversation(
     conversation.resolved_at = resolved_at or now
     conversation.updated_at = now
 
-    if state == "opted_out":
-        conversation.opted_out = True
+    if state == "opted_out" or shipment_status == "opted_out":
+        if state == "opted_out":
+            conversation.opted_out = True
         if shipment is not None:
             shipment.status = "opted_out"
+            tenant_fp = shipment.tenant_fingerprint or conversation.tenant_fingerprint
+            record_phone_opt_out(
+                session,
+                shipment.customer_phone,
+                tenant_fingerprint=tenant_fp,
+                source_awb=shipment.awb,
+                commit=False,
+            )
     elif shipment is not None and shipment_status is not None:
         shipment.status = shipment_status
 
