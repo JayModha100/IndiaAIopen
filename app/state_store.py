@@ -315,6 +315,7 @@ def upsert_shipment_from_ndr(
         existing.attempt_no = attempt_no
         if existing.status != "opted_out" and not phone_opted_out:
             existing.status = "open"
+            existing.outcome_action = None
 
     existing.updated_at = now
     session.commit()
@@ -438,6 +439,27 @@ def add_message(
             f"Customer for conversation {conversation_id} has opted out; cannot add message."
         )
 
+    return _store_message(session, conversation, shipment, sender, text)
+
+
+def record_stop_response(session: Session, conversation: Conversation, language: str) -> str:
+    """Record only the single controlled response to the triggering STOP turn."""
+    from app import reply_templates
+
+    last = (session.query(Message).filter_by(conversation_id=conversation.id)
+            .order_by(Message.id.desc()).first())
+    if not conversation.opted_out or not last or last.sender != "customer":
+        raise CustomerOptedOutError("Cannot respond after opt-out")
+    shipment = session.get(Shipment, conversation.awb)
+    reply = (reply_templates.opt_out(language) if conversation.state == "opted_out"
+             else reply_templates.escalated_ops(language))
+    _store_message(session, conversation, shipment, "agent", reply)
+    return reply
+
+
+def _store_message(session: Session, conversation: Conversation, shipment: Shipment,
+                   sender: str, text: str) -> Message:
+    conversation_id = conversation.id
     phones, addresses = _known_pii_for_shipment(shipment)
     redacted = redact_pii(text, known_phones=phones, known_addresses=addresses)
     now = _utcnow()

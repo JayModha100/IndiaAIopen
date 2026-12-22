@@ -112,14 +112,14 @@ def test_upsert_preserves_status_outcome_corrected_address_and_reopens_on_higher
             assert same_attempt.outcome_action == "address_updated"
             assert same_attempt.address_line1 == "Flat 302, Shanti Apartments"
 
-            # Higher attempt_no reopens shipment, still preserving corrected address & outcome
+            # Higher attempt_no preserves the corrected address and clears the active outcome.
             higher_attempt = upsert_shipment_from_ndr(
                 s,
                 _sample_ndr("DLV2", attempt_no=2, line1="999 Stale TMS Address"),
             )
             assert higher_attempt.attempt_no == 2
             assert higher_attempt.status == "open"
-            assert higher_attempt.outcome_action == "address_updated"
+            assert higher_attempt.outcome_action is None
             assert higher_attempt.address_line1 == "Flat 302, Shanti Apartments"
 
             # eval_tms_api_key was cleared to NULL on close

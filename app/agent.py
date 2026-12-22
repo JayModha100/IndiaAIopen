@@ -28,12 +28,13 @@ from app.state_store import (
     append_timeline_event,
     close_conversation,
     is_phone_opted_out,
-    mark_shipment_address_corrected,
     record_llm_failure,
     record_llm_usage,
     record_phone_opt_out,
+    record_stop_response,
 )
 from app.tms_client import TMSClient, TMSClientError
+from app.writeback_service import execute_writeback
 from app.validators import get_valid_reattempt_dates, validate_reattempt
 
 logger = logging.getLogger(__name__)
@@ -550,119 +551,13 @@ async def _execute_confirmed_action(
                 templates.valid_dates_prompt(lang, valid_dates),
             )
 
-    try:
-        api_key = _resolve_conversation_api_key(conversation)
-        if action_name == "reattempt":
-            await tms_client.schedule_reattempt(
-                shipment.awb,
-                str(pending_action["date_str"]),
-                str(pending_action["slot"]),
-                note="Confirmed via NDR chat",
-                api_key=api_key,
-                ndr_id=shipment.ndr_id,
-                now_ist=now_ist,
-            )
-            target_status = "rescued"
-            outcome_action = "reattempt"
-        elif action_name == "address_update":
-            line1 = str(pending_action["line1"])
-            landmark = str(pending_action.get("landmark") or "")
-            city = str(pending_action.get("city") or shipment.address_city or "")
-            pincode = str(pending_action["pincode"])
-            await tms_client.update_address(
-                shipment.awb,
-                line1=line1,
-                landmark=landmark,
-                city=city,
-                pincode=pincode,
-                api_key=api_key,
-                ndr_id=shipment.ndr_id,
-            )
-            mark_shipment_address_corrected(
-                session,
-                shipment.awb,
-                line1=line1,
-                landmark=landmark,
-                city=city,
-                pincode=pincode,
-            )
-            target_status = "rescued"
-            outcome_action = "address_update"
-        elif action_name == "prepaid":
-            await tms_client.switch_to_prepaid(
-                shipment.awb,
-                api_key=api_key,
-                ndr_id=shipment.ndr_id,
-            )
-            target_status = "rescued"
-            outcome_action = "prepaid"
-        elif action_name == "rto":
-            await tms_client.mark_rto(
-                shipment.awb,
-                reason=str(pending_action.get("reason") or "customer_refused"),
-                api_key=api_key,
-                ndr_id=shipment.ndr_id,
-            )
-            target_status = "rto_confirmed"
-            outcome_action = "rto"
-        else:
-            _save_pending_action(conversation, None)
-            conversation.state = "awaiting_info"
-            session.commit()
-            return _save_agent_reply(
-                session,
-                conversation,
-                lang,
-                templates.clarify_delivery(lang),
-            )
-    except (TMSClientError, ValueError, Exception) as exc:
-        # Correction 1: keep pending_action, do not resolve, append failure, escalate to ops
-        logger.warning(
-            "TMS write-back failed for AWB %s (%s): %s",
-            shipment.awb,
-            action_name,
-            type(exc).__name__,
-        )
-        conversation.state = "escalated_ops"
-        conversation.eval_tms_api_key = None
-        shipment.status = "escalated_ops"
-        session.commit()
-        append_timeline_event(
-            session,
-            awb=shipment.awb,
-            event_type="tms_writeback_failed",
-            summary=f"TMS write-back failed for {action_name}; escalated to ops",
-            conversation_id=conversation.id,
-            metadata={"action": action_name, "error_type": type(exc).__name__},
-        )
-        return _save_agent_reply(
-            session,
-            conversation,
-            lang,
-            templates.escalated_ops(lang),
-        )
-
-    # Confirmed 2xx write-back succeeded
-    _save_pending_action(conversation, None)
-    close_conversation(
-        session,
-        conversation.id,
-        "resolved",
-        shipment_status=target_status,
-        outcome_action=outcome_action,
+    verified = await execute_writeback(
+        session, tms_client, conversation, shipment, pending_action, now_ist,
+        _resolve_conversation_api_key,
     )
-    append_timeline_event(
-        session,
-        awb=shipment.awb,
-        event_type="tms_writeback_succeeded",
-        summary=f"TMS write-back completed: {outcome_action}",
-        conversation_id=conversation.id,
-        metadata={"action": outcome_action, "shipment_status": target_status},
-    )
-
-    return _save_agent_reply(
-        session, conversation, lang, templates.completed(lang, shipment, outcome_action, pending_action)
-    )
+    reply = (templates.completed(lang, shipment, action_name, pending_action)
+             if verified else templates.escalated_ops(lang))
+    return _save_agent_reply(session, conversation, lang, reply)
 
 
 async def _handle_address_flow(
@@ -889,77 +784,21 @@ async def handle_customer_message(
 
     # Fast-Path 1 (checked BEFORE human_takeover and abuse): STOP Opt-Out -> 1 confirmation reply, then permanent suppression
     if _is_opt_out_message(text):
-        try:
-            api_key = _resolve_conversation_api_key(conversation)
-            has_credential = True
-        except MissingEvalCredentialError:
-            api_key = None
-            has_credential = False
-
-        stop_confirm_text = templates.opt_out(detected_lang)
-        replies = _save_agent_reply(session, conversation, detected_lang, stop_confirm_text)
-
-        now_utc = datetime.now(timezone.utc)
-        # Persist local opt-out and clear eval_tms_api_key immediately upon closure
+        # Suppress locally immediately, independently of remote acknowledgement.
         record_phone_opt_out(
-            session,
-            shipment.customer_phone,
-            tenant_fingerprint=tenant_fp,
-            source_awb=shipment.awb,
-            commit=False,
+            session, shipment.customer_phone, tenant_fingerprint=tenant_fp,
+            source_awb=shipment.awb, commit=False,
         )
         conversation.opted_out = True
-        conversation.state = "opted_out"
-        conversation.resolved_at = now_utc
-        conversation.eval_tms_api_key = None
-        _save_pending_action(conversation, None)
-        shipment.status = "opted_out"
-        shipment.outcome_action = "opt_out"
-        session.commit()
-
         append_timeline_event(
-            session,
-            awb=shipment.awb,
-            event_type="opt_out_triggered",
-            summary="Customer opted out (STOP)",
+            session, shipment.awb, "opt_out_triggered", "Customer opted out",
             conversation_id=conversation.id,
         )
-
-        # Call TMS opt-out (retry once on failure if credential is available)
-        opt_out_succeeded = False
-        if has_credential:
-            for _attempt in range(2):
-                try:
-                    await tms_client.mark_opt_out(
-                        shipment.awb, api_key=api_key, ndr_id=shipment.ndr_id
-                    )
-                    opt_out_succeeded = True
-                    break
-                except (TMSClientError, ValueError, Exception) as exc:
-                    logger.warning(
-                        "TMS opt-out failed for AWB %s: %s", shipment.awb, type(exc).__name__
-                    )
-
-        if opt_out_succeeded:
-            append_timeline_event(
-                session,
-                awb=shipment.awb,
-                event_type="tms_writeback_succeeded",
-                summary="TMS opt-out write-back succeeded",
-                conversation_id=conversation.id,
-                metadata={"action": "opt_out"},
-            )
-        else:
-            append_timeline_event(
-                session,
-                awb=shipment.awb,
-                event_type="tms_writeback_failed",
-                summary="TMS opt-out write-back failed; local opt-out active",
-                conversation_id=conversation.id,
-                metadata={"action": "opt_out"},
-            )
-
-        return replies
+        await execute_writeback(
+            session, tms_client, conversation, shipment, {"action": "opt_out"},
+            ist_now, _resolve_conversation_api_key,
+        )
+        return [record_stop_response(session, conversation, detected_lang)]
 
     if conversation.human_takeover:
         return []

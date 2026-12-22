@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 import httpx
+
+from scripts.eval_harness import offline_write_ack
 import pytest
 
 import app.agent as agent_module
@@ -242,7 +244,7 @@ def test_deterministic_zero_cost_and_llm_usage_and_failure_persistence(tmp_path:
     SessionFactory = create_session_factory(eng)
 
     def tms_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"status": "OK"})
+        return offline_write_ack(request)
 
     fail_mode = [False]
 
@@ -370,7 +372,7 @@ def test_ops_analytics_endpoint_auth_tenant_and_web_chat_only_scope(
     tmp_path: Path, monkeypatch
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"status": "OK"})
+        return offline_write_ack(request)
 
     db_url = f"sqlite:///{tmp_path / 'analytics_api.db'}"
     eng = create_db_engine(db_url)
@@ -642,7 +644,7 @@ def test_cancellation_affirmation_never_confirms_non_rto_pending_actions(
         if request.method == "POST":
             body = json.loads(request.content.decode("utf-8")) if request.content else {}
             writes.append((request.url.path, body))
-            return httpx.Response(200, json={"status": "OK"})
+            return offline_write_ack(request)
         return httpx.Response(404)
 
     async def no_sleep(_: float) -> None:
@@ -849,7 +851,7 @@ def test_mixed_channel_same_awb_isolation_in_metrics_and_analytics(
     tmp_path: Path, monkeypatch
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"status": "OK"})
+        return offline_write_ack(request)
 
     db_url = f"sqlite:///{tmp_path / 'mixed_awb.db'}"
     eng = create_db_engine(db_url)
@@ -978,7 +980,7 @@ def test_mixed_channel_successive_reattempt_rto_histories_count_only_latest_outc
     tmp_path: Path, monkeypatch
 ) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"status": "OK"})
+        return offline_write_ack(request)
 
     async def no_sleep(_: float) -> None:
         return None

@@ -266,7 +266,7 @@ def test_ops_conversations_filters_masking_secret_hygiene_and_takeover(tmp_path,
 def test_ops_reply_and_reminder_return_409_when_opted_out(tmp_path, monkeypatch) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/opt-out"):
-            return httpx.Response(200, json={"status": "opted_out"})
+            return httpx.Response(200, json={"status": "opted_out", "opted_out": True})
         return httpx.Response(404, json={})
 
     try:
@@ -947,7 +947,7 @@ def test_address_update_quick_replies_all_four_languages_and_subsequent_submissi
             )
         if request.url.path.endswith("/address"):
             addr_posts.append(_json.loads(request.content))
-            return httpx.Response(200, json={"status": "updated"})
+            return httpx.Response(200, json={"address": addr_posts[-1]})
         return httpx.Response(404, json={})
 
     cases = [

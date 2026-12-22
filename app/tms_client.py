@@ -27,6 +27,7 @@ from app.ledger import (
     mark_failed_permanent,
     mark_succeeded,
 )
+from app.writeback_service import verify_or_reconcile
 from app.validators import validate_pincode, validate_reattempt
 
 logger = logging.getLogger(__name__)
@@ -263,6 +264,15 @@ def _safe_parse_json(response: httpx.Response) -> Any:
         return {"raw_text": response.text}
 
 
+def _parse_evidence(response: httpx.Response) -> dict | None:
+    """Only JSON objects can serve as write or reconciliation evidence."""
+    try:
+        data = response.json()
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _parse_retry_after(header_value: str | None, max_wait: float | None) -> float:
     if not header_value:
         wait = 1.0
@@ -390,7 +400,7 @@ class TMSClient:
                     self._max_retries + 1,
                     type(exc).__name__,
                 )
-                if attempt >= self._max_retries:
+                if on_attempt is not None or attempt >= self._max_retries:
                     raise TMSClientError(last_error_msg) from exc
                 delay = self._base_backoff_seconds * (2**attempt)
                 delay += self._jitter_fn(delay)
@@ -465,6 +475,7 @@ class TMSClient:
         payload: dict[str, Any],
         api_key: str | None = None,
         ndr_id: str | None = None,
+        project: Callable[[Session, dict], None] | None = None,
     ) -> dict[str, Any]:
         resolved_key = self._resolve_api_key(api_key)
         lock = self._coordinator().get_write_lock(resolved_key, awb)
@@ -480,11 +491,9 @@ class TMSClient:
                     ndr_id=ndr_id,
                 )
 
-                if entry.status == "succeeded":
-                    if entry.response_body_json:
-                        return json.loads(entry.response_body_json)
-                    return {}
-
+                cached = entry.status == "succeeded"
+                cached_body = entry.response_body_json
+                cached_status = entry.response_status
                 if entry.status == "superseded":
                     raise TMSClientError(
                         f"Ledger entry {entry.idempotency_key} is superseded and cannot be sent."
@@ -498,53 +507,54 @@ class TMSClient:
                 with self._session_factory() as attempt_session:
                     mark_attempt(attempt_session, entry_id)
 
-            try:
-                response = await self._request_with_retry(
-                    "POST",
-                    path,
-                    api_key=resolved_key,
-                    priority=PRIORITY_HIGH,
-                    json_body=body_to_send,
-                    extra_headers={"Idempotency-Key": idempotency_key},
-                    on_attempt=record_attempt,
-                )
-            except TMSPermanentError as exc:
-                with self._session_factory() as err_session:
-                    mark_failed_permanent(
-                        err_session,
-                        entry_id,
-                        response_status=exc.status_code,
-                        response_body=exc.body,
-                        error=str(exc),
+            body = None
+            status = cached_status or 200
+            if cached:
+                # Older ledger rows may have cached a generic 200. Never replay
+                # the POST to validate them.
+                try:
+                    body = json.loads(cached_body or "null")
+                except ValueError:
+                    pass
+            else:
+                try:
+                    response = await self._request_with_retry(
+                        "POST", path, api_key=resolved_key, priority=PRIORITY_HIGH,
+                        json_body=body_to_send,
+                        extra_headers={"Idempotency-Key": idempotency_key},
+                        on_attempt=record_attempt,
                     )
-                raise
-            except TMSClientError as exc:
-                with self._session_factory() as amb_session:
-                    mark_ambiguous(amb_session, entry_id, error=str(exc))
-                raise TMSAmbiguousWriteError(
-                    idempotency_key=idempotency_key,
-                    message=(
-                        f"Write {intent_type} for AWB {awb} ended with ambiguous outcome "
-                        f"under Idempotency-Key {idempotency_key}: {exc}"
-                    ),
-                ) from exc
+                    status = response.status_code
+                    body = _parse_evidence(response)
+                except TMSPermanentError as exc:
+                    with self._session_factory() as db:
+                        mark_failed_permanent(
+                            db, entry_id, response_status=exc.status_code,
+                            response_body=exc.body, error=str(exc),
+                        )
+                    raise
+                except TMSClientError:
+                    # A dropped POST may have committed remotely.
+                    pass
 
-            if not (200 <= response.status_code < 300):
-                raise TMSUnexpectedResponseError(
-                    status_code=response.status_code,
-                    message=f"Unexpected non-2xx write status {response.status_code}",
-                    body=_safe_parse_json(response),
-                )
+            verified, reconciled = await verify_or_reconcile(
+                intent_type, awb, body_to_send, body,
+                lambda: self.get_shipment(awb, api_key=resolved_key),
+            )
+            if verified is None:
+                with self._session_factory() as db:
+                    mark_ambiguous(db, entry_id, error="TMS outcome unverified")
+                raise TMSAmbiguousWriteError(idempotency_key, "TMS outcome unverified")
 
-            parsed_body = _safe_parse_json(response)
-            with self._session_factory() as ok_session:
-                mark_succeeded(
-                    ok_session,
-                    entry_id,
-                    response_status=response.status_code,
-                    response_body=parsed_body,
-                )
-            return parsed_body
+            with self._session_factory() as db:
+                if project:
+                    project(db, body_to_send)
+                if not cached or reconciled:
+                    mark_succeeded(db, entry_id, response_status=200 if reconciled else status,
+                                   response_body=verified)
+                elif project:
+                    db.commit()
+            return verified
 
     # --- Read Endpoints ---
 
@@ -608,7 +618,10 @@ class TMSClient:
             api_key=resolved_key,
             priority=PRIORITY_HIGH,
         )
-        return _safe_parse_json(response)
+        snapshot = _parse_evidence(response)
+        if snapshot is None:
+            raise TMSClientError("Invalid shipment snapshot")
+        return snapshot
 
     async def check_pincode(
         self, pincode: str, api_key: str | None = None
@@ -670,6 +683,7 @@ class TMSClient:
         api_key: str | None = None,
         ndr_id: str | None = None,
         now_ist: datetime | None = None,
+        project: Callable[[Session, dict], None] | None = None,
     ) -> dict[str, Any]:
         """Validate IST date/slot locally and idempotently schedule a re-attempt."""
         validate_reattempt(date_str, slot, now_ist=now_ist)
@@ -680,6 +694,7 @@ class TMSClient:
             payload={"date": date_str.strip(), "slot": slot, "note": note},
             api_key=api_key,
             ndr_id=ndr_id,
+            project=project,
         )
 
     async def update_address(
@@ -691,6 +706,7 @@ class TMSClient:
         pincode: str,
         api_key: str | None = None,
         ndr_id: str | None = None,
+        project: Callable[[Session, dict], None] | None = None,
     ) -> dict[str, Any]:
         """Validate pincode format and serviceability, then idempotently update address."""
         clean_pincode = validate_pincode(pincode)
@@ -714,6 +730,7 @@ class TMSClient:
             },
             api_key=api_key,
             ndr_id=ndr_id,
+            project=project,
         )
 
     async def switch_to_prepaid(
@@ -721,6 +738,7 @@ class TMSClient:
         awb: str,
         api_key: str | None = None,
         ndr_id: str | None = None,
+        project: Callable[[Session, dict], None] | None = None,
     ) -> dict[str, Any]:
         """Idempotently switch shipment payment mode to prepaid."""
         return await self._execute_ledgered_write(
@@ -730,6 +748,7 @@ class TMSClient:
             payload={"mode": "prepaid"},
             api_key=api_key,
             ndr_id=ndr_id,
+            project=project,
         )
 
     async def mark_rto(
@@ -738,6 +757,7 @@ class TMSClient:
         reason: str,
         api_key: str | None = None,
         ndr_id: str | None = None,
+        project: Callable[[Session, dict], None] | None = None,
     ) -> dict[str, Any]:
         """Idempotently mark shipment for Return-to-Origin."""
         return await self._execute_ledgered_write(
@@ -747,6 +767,7 @@ class TMSClient:
             payload={"reason": reason},
             api_key=api_key,
             ndr_id=ndr_id,
+            project=project,
         )
 
     async def mark_opt_out(
@@ -754,6 +775,7 @@ class TMSClient:
         awb: str,
         api_key: str | None = None,
         ndr_id: str | None = None,
+        project: Callable[[Session, dict], None] | None = None,
     ) -> dict[str, Any]:
         """Idempotently opt the shipment/customer out of further outreach."""
         return await self._execute_ledgered_write(
@@ -763,4 +785,5 @@ class TMSClient:
             payload={},
             api_key=api_key,
             ndr_id=ndr_id,
+            project=project,
         )

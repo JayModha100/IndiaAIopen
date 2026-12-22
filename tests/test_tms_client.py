@@ -110,7 +110,7 @@ def test_priority_high_write_executes_before_queued_low_poll(tmp_path: Path) -> 
     def handler(request: httpx.Request) -> httpx.Response:
         order.append(f"{request.method} {request.url.path}")
         if request.method == "POST":
-            return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED"})
+            return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED", **json.loads(request.content)})
         return httpx.Response(200, json={"data": [], "next_page": None})
 
     async def run() -> None:
@@ -263,7 +263,7 @@ def test_500_retries_with_backoff_and_succeeds(tmp_path: Path) -> None:
         eng.dispose()
 
 
-def test_dropped_write_retries_with_same_key_and_caches_result(tmp_path: Path) -> None:
+def test_dropped_write_reconciles_with_one_key_and_caches_result(tmp_path: Path) -> None:
     SessionFactory, eng = _setup_db(tmp_path)
     now_ist = datetime(2026, 12, 21, 12, 0, tzinfo=IST)
     keys_sent: list[str] = []
@@ -272,10 +272,11 @@ def test_dropped_write_retries_with_same_key_and_caches_result(tmp_path: Path) -
         return None
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"awb": "AWB1", "next_attempt_date": "2026-12-22",
+                                             "next_attempt_slot": "morning"})
         keys_sent.append(request.headers["Idempotency-Key"])
-        if len(keys_sent) == 1:
-            raise httpx.ReadTimeout("dropped response", request=request)
-        return httpx.Response(200, json={"awb": "AWB1", "status": "REATTEMPT_SCHEDULED"})
+        raise httpx.ReadTimeout("dropped response", request=request)
 
     async def run() -> None:
         async with TMSClient(
@@ -296,9 +297,9 @@ def test_dropped_write_retries_with_same_key_and_caches_result(tmp_path: Path) -
 
     try:
         asyncio.run(run())
-        # Two HTTP attempts (dropped + retry), then 0 HTTP requests on repeat call
-        assert len(keys_sent) == 2
-        assert keys_sent[0] == keys_sent[1]
+        assert len(keys_sent) == 1
+        with SessionFactory() as db:
+            assert db.query(WritebackEntry).one().idempotency_key == keys_sent[0]
     finally:
         eng.dispose()
 
@@ -315,10 +316,12 @@ def test_exhausted_dropped_write_marks_ambiguous_and_resends_stored_body(
         return None
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={})
         observed.append((request.headers["Idempotency-Key"], request.content.decode()))
         if fail_all[0]:
             raise httpx.RemoteProtocolError("connection dropped", request=request)
-        return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED"})
+        return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED", **json.loads(request.content)})
 
     async def run() -> None:
         async with TMSClient(
@@ -350,9 +353,9 @@ def test_exhausted_dropped_write_marks_ambiguous_and_resends_stored_body(
 
     try:
         asyncio.run(run())
-        assert len(observed) == 3
+        assert len(observed) == 2
         assert len({k for k, _ in observed}) == 1
-        assert json.loads(observed[2][1])["note"] == "first note"
+        assert json.loads(observed[1][1])["note"] == "first note"
     finally:
         eng.dispose()
 
@@ -550,7 +553,7 @@ def test_cross_client_shared_rate_limiter_and_write_lock(tmp_path: Path) -> None
             if request.method == "POST":
                 post_calls[0] += 1
                 await asyncio.sleep(0.02)
-                return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED"})
+                return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED", **json.loads(request.content)})
             return httpx.Response(200, json={"awb": "AWB_X"})
 
     async def run() -> None:
@@ -580,7 +583,7 @@ def test_cross_client_shared_rate_limiter_and_write_lock(tmp_path: Path) -> None
                 c1.schedule_reattempt("AWB_X", "2026-12-22", "morning", now_ist=now_ist),
                 c2.schedule_reattempt("AWB_X", "2026-12-22", "morning", now_ist=now_ist),
             )
-            assert r1 == r2 == {"status": "REATTEMPT_SCHEDULED"}
+            assert r1 == r2 and r1["status"] == "REATTEMPT_SCHEDULED"
 
             # 2) Budget is 2 rpm: 1 slot used by the write above + 1 read = 2 slots;
             # next read via c2 must wait for the shared 60s window!
@@ -615,7 +618,7 @@ def test_cross_client_differing_rate_configs_share_lock_and_rate_limiter(
             if request.method == "POST":
                 post_calls[0] += 1
                 await asyncio.sleep(0.02)
-                return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED"})
+                return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED", **json.loads(request.content)})
             return httpx.Response(200, json={"awb": "AWB_DIFF"})
 
     async def run() -> None:
@@ -655,7 +658,7 @@ def test_cross_client_differing_rate_configs_share_lock_and_rate_limiter(
                 c_strict.schedule_reattempt("AWB_DIFF", "2026-12-22", "morning", now_ist=now_ist),
                 c_looser.schedule_reattempt("AWB_DIFF", "2026-12-22", "morning", now_ist=now_ist),
             )
-            assert r1 == r2 == {"status": "REATTEMPT_SCHEDULED"}
+            assert r1 == r2 and r1["status"] == "REATTEMPT_SCHEDULED"
 
             # Budget tightened to min(2, 10)=2 across max(60, 30)=60s:
             # 1 slot used by write + 1 read = 2 slots; 3rd call via c_looser must sleep 60s!
@@ -679,7 +682,7 @@ def test_date_a_then_b_then_a_makes_three_tms_writes(tmp_path: Path) -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         keys_sent.append(request.headers["Idempotency-Key"])
-        return httpx.Response(200, json={"ok": len(keys_sent)})
+        return httpx.Response(200, json={"ok": True, **json.loads(request.content)})
 
     async def run() -> None:
         async with TMSClient(
@@ -707,7 +710,7 @@ def test_changed_note_does_not_make_a_new_key(tmp_path: Path) -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         keys_sent.append(request.headers["Idempotency-Key"])
-        return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED"})
+        return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED", **json.loads(request.content)})
 
     async def run() -> None:
         async with TMSClient(
@@ -742,7 +745,7 @@ def test_two_concurrent_identical_calls_create_one_ledger_entry(tmp_path: Path) 
         async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             http_calls[0] += 1
             await asyncio.sleep(0.02)
-            return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED"})
+            return httpx.Response(200, json={"status": "REATTEMPT_SCHEDULED", **json.loads(request.content)})
 
     async def run() -> None:
         async with TMSClient(
@@ -759,7 +762,7 @@ def test_two_concurrent_identical_calls_create_one_ledger_entry(tmp_path: Path) 
                     "AWB_CONC", "2026-12-22", "morning", now_ist=now_ist
                 ),
             )
-            assert r1 == r2 == {"status": "REATTEMPT_SCHEDULED"}
+            assert r1 == r2 and r1["status"] == "REATTEMPT_SCHEDULED"
 
     try:
         asyncio.run(run())

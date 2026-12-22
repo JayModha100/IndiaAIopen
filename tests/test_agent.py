@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from scripts.eval_harness import offline_write_ack
+
 from app.agent import (
     detect_language,
     enforce_no_promise_reply,
@@ -85,7 +87,7 @@ def _mock_tms(
                 return httpx.Response(500, json={"error": "down"})
             if fail_writes:
                 return httpx.Response(500, json={"error": "tms down"})
-            return httpx.Response(200, json={"status": "OK", "awb": "AWB"})
+            return offline_write_ack(request)
         return httpx.Response(404)
 
     async def no_sleep(_: float) -> None:
@@ -614,7 +616,7 @@ def test_reminder_suppressed_on_takeover_or_durable_opt_out_and_eval_no_fallback
             return httpx.Response(
                 200, json={"pincode": "400021", "valid": True, "serviceable": True}
             )
-        return httpx.Response(200, json={"status": "OK"})
+        return offline_write_ack(request)
 
     async def no_sleep(_: float) -> None:
         return None

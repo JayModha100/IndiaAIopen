@@ -354,7 +354,7 @@ async def _evaluate_rows_async(
                     else {}
                 )
                 per_row_posts[awb].append((request.url.path, body))
-                return httpx.Response(200, json={"status": "OK", "awb": awb})
+                return offline_write_ack(request)
             return httpx.Response(404, json={"error": "not_found"})
 
         sim_clock = [0.0]
@@ -633,6 +633,25 @@ def _print_side_by_side_summary(
         print("\nConfusion Matrix (Dataset Gold -> Predicted):")
         for gold_act, preds in sorted(dataset_report["confusion_matrix"].items()):
             print(f"  {gold_act:<16} -> {preds}")
+
+
+def offline_write_ack(request: httpx.Request) -> httpx.Response:
+    """Simulate the persisted shipment fields independently of eval labels."""
+    awb, endpoint = request.url.path.split("/")[-2:]
+    body = json.loads(request.content or b"{}")
+    if endpoint == "reattempt":
+        fields = {"next_attempt": {"date": body["date"], "slot": body["slot"]}}
+    elif endpoint == "address":
+        fields = {"address": body}
+    elif endpoint == "payment-mode":
+        fields = {"payment_mode": body["mode"]}
+    elif endpoint == "rto":
+        fields = {"status": "rto_initiated"}
+    elif endpoint == "opt-out":
+        fields = {"opted_out": True}
+    else:
+        return httpx.Response(404)
+    return httpx.Response(200, json={"awb": awb, **fields})
 
 
 def run_eval_harness(

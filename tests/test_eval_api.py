@@ -8,6 +8,8 @@ from zoneinfo import ZoneInfo
 from fastapi.testclient import TestClient
 import httpx
 
+from scripts.eval_harness import offline_write_ack
+
 from app.db import create_db_engine, create_session_factory, init_db
 from app.main import app
 from app.models import Conversation, Shipment
@@ -140,7 +142,7 @@ def test_eval_start_fetches_only_awb_and_runs_end_to_end_flows(tmp_path: Path) -
         if request.method == "POST":
             if fail_reattempt[0] and request.url.path.endswith("/reattempt"):
                 return httpx.Response(500, json={"error": "upstream"})
-            return httpx.Response(200, json={"status": "OK"})
+            return offline_write_ack(request)
         return httpx.Response(404)
 
     test_app, SessionFactory, eng = _make_eval_app(tmp_path, handler, enabled=True)
