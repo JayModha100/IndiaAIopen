@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app.agent import generate_opener, handle_customer_message, normalize_language
@@ -105,12 +106,18 @@ async def lifespan(fastapi_app: FastAPI):
             poller_task.cancel()
             with suppress(asyncio.CancelledError):
                 await poller_task
+        manual_poll_task = getattr(fastapi_app.state, "ops_poll_task", None)
+        if manual_poll_task is not None and not manual_poll_task.done():
+            manual_poll_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await manual_poll_task
         owned_tms = getattr(fastapi_app.state, "owned_tms_client", None)
         if owned_tms is not None:
             await owned_tms.aclose()
 
 
 app = FastAPI(title="Dellivery NDR Rescue", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(_STATIC_DIR), html=False), name="static")
 app.include_router(ops_router)
 
 

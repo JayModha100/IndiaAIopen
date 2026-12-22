@@ -43,6 +43,10 @@ class Settings:
     ops_username: str = "ops"
     ops_password: str = ""
     webhook_secret: str = ""
+    risk_high_min_attempt: int = 2
+    risk_high_cod_amount: int = 1000
+    risk_medium_min_attempt: int = 2
+    ops_poll_default_max_pages: int = 2
 
 
 def load_settings() -> Settings:
@@ -74,6 +78,18 @@ def load_settings() -> Settings:
         ops_username=os.getenv("OPS_USERNAME", "ops"),
         ops_password=os.getenv("OPS_PASSWORD", ""),
         webhook_secret=os.getenv("WEBHOOK_SECRET", ""),
+        risk_high_min_attempt=_parse_int(
+            os.getenv("RISK_HIGH_MIN_ATTEMPT"), 2, minimum=1
+        ),
+        risk_high_cod_amount=_parse_int(
+            os.getenv("RISK_HIGH_COD_AMOUNT"), 1000, minimum=0
+        ),
+        risk_medium_min_attempt=_parse_int(
+            os.getenv("RISK_MEDIUM_MIN_ATTEMPT"), 2, minimum=1
+        ),
+        ops_poll_default_max_pages=_parse_int(
+            os.getenv("OPS_POLL_DEFAULT_MAX_PAGES"), 2, minimum=1
+        ),
     )
 
 

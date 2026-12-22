@@ -1,16 +1,21 @@
 """FastAPI routes for Ops Console (/api/ops/*), Customer Chat (/api/chat/*), and Webhooks."""
 
+import asyncio
 from collections import deque
+from datetime import datetime, timedelta, timezone
 import hmac
 import json
 import logging
 import time
 from typing import Any
 import uuid
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy import text
 
 from app.agent import (
     generate_opener,
@@ -19,7 +24,7 @@ from app.agent import (
     trigger_no_reply_reminder,
 )
 import app.config as config_module
-from app.db import SessionLocal
+from app.db import SessionLocal, normalize_database_url
 from app.ledger import compute_api_key_fingerprint
 from app.llm_client import GeminiLLMClient
 from app.models import Conversation, Message, Shipment
@@ -31,8 +36,12 @@ from app.state_store import (
     TenantMismatchError,
     add_message,
     append_timeline_event,
+    compute_rto_risk,
     create_conversation,
+    get_ops_breakdowns,
     get_ops_metrics,
+    get_resolution_source,
+    get_sanitized_writebacks,
     get_shipment_timeline,
     is_phone_opted_out,
     serialize_conversation,
@@ -252,6 +261,111 @@ def _extract_ndr_payload(raw_response: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+_WEEKDAY_NAMES: dict[str, list[str]] = {
+    "en": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"],
+    "hinglish": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"],
+    "hi": ["सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शुक्रवार", "शनिवार", "रविवार"],
+    "ta": ["திங்கள்", "செவ்வாய்", "புதன்", "வியாழன்", "வெள்ளி", "சனி", "ஞாயிறு"],
+}
+_EVENING_WORD: dict[str, str] = {
+    "en": "evening",
+    "hinglish": "shaam",
+    "hi": "शाम",
+    "ta": "மாலை",
+}
+
+
+def build_quick_reply_chips(
+    shipment: Shipment,
+    language: str | None = None,
+    *,
+    now_ist: datetime | None = None,
+) -> list[dict[str, str]]:
+    """Build localized quick-reply chips with nearest non-Sunday IST date and conditional UPI."""
+    lang = normalize_language(language or shipment.preferred_language)
+    tz = ZoneInfo(config_module.settings.app_timezone)
+    ist_now = now_ist.astimezone(tz) if (now_ist and now_ist.tzinfo) else (
+        now_ist.replace(tzinfo=tz) if now_ist else datetime.now(tz)
+    )
+    today_ist = ist_now.date()
+
+    target_date = today_ist
+    for offset in (1, 2, 3):
+        candidate = today_ist + timedelta(days=offset)
+        if candidate.weekday() != 6:  # Exclude Sunday
+            target_date = candidate
+            break
+    if target_date.weekday() == 6:
+        target_date = today_ist + timedelta(days=1)
+
+    day_name = _WEEKDAY_NAMES.get(lang, _WEEKDAY_NAMES["en"])[target_date.weekday()]
+    slot_word = _EVENING_WORD.get(lang, "evening")
+    date_iso = target_date.isoformat()
+
+    chips: list[dict[str, str]] = [
+        {
+            "label": f"{day_name} {slot_word}",
+            "text": f"{day_name} ({date_iso}) {slot_word}",
+            "kind": "primary",
+        },
+        {
+            "label": {
+                "en": "Update address",
+                "hinglish": "Address update karo",
+                "hi": "पता अपडेट करें",
+                "ta": "முகவரியை மாற்று",
+            }[lang],
+            "text": {
+                "en": "I want to update my delivery address",
+                "hinglish": "Mujhe apna address update karna hai",
+                "hi": "मुझे अपना डिलीवरी पता अपडेट करना है",
+                "ta": "எனது டெலிவரி முகவரியை மாற்ற வேண்டும்",
+            }[lang],
+            "kind": "action",
+        },
+    ]
+
+    if str(shipment.reason_code or "").upper() == "COD_NOT_READY":
+        chips.append(
+            {
+                "label": {
+                    "en": "Pay online (UPI)",
+                    "hinglish": "Online pay (UPI)",
+                    "hi": "ऑनलाइन भुगतान (UPI)",
+                    "ta": "ஆன்லைன் செலுத்து (UPI)",
+                }[lang],
+                "text": {
+                    "en": "I can pay online via UPI",
+                    "hinglish": "Main online UPI se pay kar dunga",
+                    "hi": "मैं ऑनलाइन यूपीआई से भुगतान कर दूंगा",
+                    "ta": "நான் ஆன்லைனில் யூபிஐ மூலம் செலுத்துகிறேன்",
+                }[lang],
+                "kind": "action",
+            }
+        )
+
+    chips.append(
+        {
+            "label": {
+                "en": "Cancel order",
+                "hinglish": "Order cancel karo",
+                "hi": "ऑर्डर रद्द करें",
+                "ta": "ஆர்டரை ரத்து செய்",
+            }[lang],
+            "text": {
+                "en": "Please cancel and return it",
+                "hinglish": "Order cancel karo, wapas bhej do",
+                "hi": "कृपया ऑर्डर रद्द कीजिए",
+                "ta": "ஆர்டரை ரத்து செய்யுங்கள்",
+            }[lang],
+            "kind": "action",
+        }
+    )
+
+    chips.append({"label": "STOP", "text": "STOP", "kind": "stop"})
+    return chips
+
+
 # --- Ops Endpoints (/api/ops/*) ---
 
 
@@ -264,6 +378,56 @@ def ops_metrics(
     session_factory = _get_session_factory(request)
     with session_factory() as session:
         return get_ops_metrics(session)
+
+
+@router.get("/api/ops/analytics")
+def ops_analytics(
+    request: Request,
+    _ops_user: str = Depends(require_ops_auth),
+) -> dict[str, Any]:
+    """Return live Ops metrics alongside reason-code and language breakdowns."""
+    session_factory = _get_session_factory(request)
+    with session_factory() as session:
+        return {
+            "metrics": get_ops_metrics(session),
+            **get_ops_breakdowns(session),
+        }
+
+
+@router.get("/api/ops/system-health")
+def ops_system_health(
+    request: Request,
+    _ops_user: str = Depends(require_ops_auth),
+) -> dict[str, Any]:
+    """Return sanitized integration & database health (executes SELECT 1)."""
+    runtime_settings = get_runtime_settings(request)
+    normalized_url = normalize_database_url(runtime_settings.database_url)
+    backend = "postgresql" if normalized_url.startswith("postgresql") else "sqlite"
+
+    session_factory = _get_session_factory(request)
+    db_connected = False
+    try:
+        with session_factory() as session:
+            session.execute(text("SELECT 1"))
+            db_connected = True
+    except Exception:
+        db_connected = False
+
+    return {
+        "database": {"backend": backend, "connected": db_connected},
+        "tms": {
+            "base_url": runtime_settings.tms_base_url,
+            "api_key_configured": bool(runtime_settings.tms_api_key),
+        },
+        "llm": {
+            "model": runtime_settings.llm_model,
+            "api_key_configured": bool(runtime_settings.llm_api_key),
+        },
+        "eval_hooks_enabled": runtime_settings.enable_eval_hooks,
+        "poller_enabled": runtime_settings.enable_poller,
+        "webhook_path": "/api/webhooks/ndr",
+        "openapi_docs_path": "/docs",
+    }
 
 
 @router.get("/api/ops/conversations")
@@ -279,17 +443,19 @@ def list_ops_conversations(
     offset: int = Query(default=0, ge=0),
     _ops_user: str = Depends(require_ops_auth),
 ) -> dict[str, Any]:
-    """Return filterable conversation list joined with shipment summary and latest message."""
+    """Return filterable conversation list joined with shipment summary, priority, and latest message."""
+    runtime_settings = get_runtime_settings(request)
     session_factory = _get_session_factory(request)
     with session_factory() as session:
         query = session.query(Conversation, Shipment).join(
             Shipment, Conversation.awb == Shipment.awb
         )
         if status:
-            clean_status = status.strip()
-            query = query.filter(
-                (Shipment.status == clean_status) | (Conversation.state == clean_status)
-            )
+            statuses = [part.strip() for part in status.split(",") if part.strip()]
+            if statuses:
+                query = query.filter(
+                    Shipment.status.in_(statuses) | Conversation.state.in_(statuses)
+                )
         if reason_code:
             query = query.filter(Shipment.reason_code == reason_code.strip())
         if language:
@@ -323,7 +489,14 @@ def list_ops_conversations(
                 .order_by(Message.created_at.desc(), Message.id.desc())
                 .first()
             )
+            rto_risk, rto_risk_reason = compute_rto_risk(
+                shipment, runtime_settings=runtime_settings
+            )
+            resolution_source = get_resolution_source(session, conv, shipment)
             entry = serialize_conversation(conv)
+            entry["rto_risk"] = rto_risk
+            entry["rto_risk_reason"] = rto_risk_reason
+            entry["resolution_source"] = resolution_source
             entry["shipment"] = _serialize_shipment_safe(shipment)
             entry["latest_message"] = (
                 _serialize_message(latest_msg) if latest_msg is not None else None
@@ -344,7 +517,8 @@ def get_ops_conversation_detail(
     request: Request,
     _ops_user: str = Depends(require_ops_auth),
 ) -> dict[str, Any]:
-    """Return conversation detail, masked shipment summary, messages, and timeline."""
+    """Return conversation detail, priority, sanitized writebacks, messages, and timeline."""
+    runtime_settings = get_runtime_settings(request)
     session_factory = _get_session_factory(request)
     with session_factory() as session:
         conv = session.get(Conversation, conversation_id)
@@ -361,10 +535,27 @@ def get_ops_conversation_detail(
             .all()
         )
         timeline = get_shipment_timeline(session, conv.awb)
+        rto_risk, rto_risk_reason = compute_rto_risk(
+            shipment, runtime_settings=runtime_settings
+        )
+        resolution_source = get_resolution_source(session, conv, shipment)
+        tenant_fp = conv.tenant_fingerprint or shipment.tenant_fingerprint
+        writebacks = get_sanitized_writebacks(
+            session, conv.awb, tenant_fingerprint=tenant_fp
+        )
+        conv_payload = serialize_conversation(conv)
+        conv_payload["rto_risk"] = rto_risk
+        conv_payload["rto_risk_reason"] = rto_risk_reason
+        conv_payload["resolution_source"] = resolution_source
+
         return {
-            "conversation": serialize_conversation(conv),
+            "conversation": conv_payload,
+            "rto_risk": rto_risk,
+            "rto_risk_reason": rto_risk_reason,
+            "resolution_source": resolution_source,
             "shipment": _serialize_shipment_safe(shipment),
             "messages": [_serialize_message(m) for m in messages],
+            "writebacks": writebacks,
             "timeline": [
                 {
                     "id": ev.id,
@@ -573,12 +764,73 @@ def post_ops_reminder(
         }
 
 
-@router.post("/api/ops/poll")
+async def _run_background_poll(
+    fastapi_app: Any,
+    *,
+    run_id: str,
+    session_factory: Any,
+    tms_client: TMSClient,
+    runtime_settings: config_module.Settings,
+    max_pages: int,
+) -> None:
+    try:
+        poll_stats = await poll_open_ndrs(
+            session_factory,
+            tms_client,
+            api_key=runtime_settings.tms_api_key,
+            max_pages=max_pages,
+            max_new_conversations=runtime_settings.max_new_conversations_per_poll,
+        )
+        with session_factory() as session:
+            reminder_stats = sweep_no_reply_reminders(
+                session,
+                reminder_after_minutes=runtime_settings.reminder_after_minutes,
+                escalate_after_minutes=runtime_settings.escalate_after_minutes,
+                tenant_api_key=runtime_settings.tms_api_key,
+            )
+        fastapi_app.state.ops_poll_state = {
+            "status": "completed",
+            "run_id": run_id,
+            "started_at": fastapi_app.state.ops_poll_state.get("started_at"),
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "max_pages": max_pages,
+            "poll": poll_stats,
+            "reminders": reminder_stats,
+            "error_type": None,
+        }
+    except asyncio.CancelledError:
+        fastapi_app.state.ops_poll_state = {
+            "status": "cancelled",
+            "run_id": run_id,
+            "started_at": fastapi_app.state.ops_poll_state.get("started_at"),
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "max_pages": max_pages,
+            "poll": None,
+            "reminders": None,
+            "error_type": "CancelledError",
+        }
+        raise
+    except Exception as exc:
+        logger.warning("Manual background poll %s failed: %s", run_id, type(exc).__name__)
+        fastapi_app.state.ops_poll_state = {
+            "status": "failed",
+            "run_id": run_id,
+            "started_at": fastapi_app.state.ops_poll_state.get("started_at"),
+            "finished_at": datetime.now(timezone.utc).isoformat(),
+            "max_pages": max_pages,
+            "poll": None,
+            "reminders": None,
+            "error_type": type(exc).__name__,
+        }
+
+
+@router.post("/api/ops/poll", status_code=202)
 async def trigger_ops_poll(
     request: Request,
+    max_pages: int | None = Query(default=None, ge=1, le=5),
     _ops_user: str = Depends(require_ops_auth),
-) -> dict[str, Any]:
-    """Trigger one full-pagination LOW-priority NDR poll and reminder sweep."""
+) -> JSONResponse:
+    """Start a bounded background NDR poll + reminder sweep and return 202 immediately."""
     runtime_settings = get_runtime_settings(request)
     if not runtime_settings.tms_api_key:
         raise HTTPException(
@@ -586,33 +838,65 @@ async def trigger_ops_poll(
             detail="TMS_API_KEY is not configured.",
         )
 
+    existing_task = getattr(request.app.state, "ops_poll_task", None)
+    if existing_task is not None and not existing_task.done():
+        raise HTTPException(
+            status_code=409,
+            detail="An NDR sync run is already in progress.",
+        )
+
+    resolved_max_pages = (
+        max_pages
+        if max_pages is not None
+        else min(5, max(1, runtime_settings.ops_poll_default_max_pages))
+    )
+    run_id = str(uuid.uuid4())
+    started_at = datetime.now(timezone.utc).isoformat()
+    initial_state = {
+        "status": "running",
+        "run_id": run_id,
+        "started_at": started_at,
+        "finished_at": None,
+        "max_pages": resolved_max_pages,
+        "poll": None,
+        "reminders": None,
+        "error_type": None,
+    }
+    request.app.state.ops_poll_state = initial_state
+
     session_factory = _get_session_factory(request)
     tms_client = _get_tms_client(request)
-    try:
-        poll_stats = await poll_open_ndrs(
-            session_factory,
-            tms_client,
-            api_key=runtime_settings.tms_api_key,
-            max_pages=None,
-            max_new_conversations=runtime_settings.max_new_conversations_per_poll,
+    request.app.state.ops_poll_task = asyncio.create_task(
+        _run_background_poll(
+            request.app,
+            run_id=run_id,
+            session_factory=session_factory,
+            tms_client=tms_client,
+            runtime_settings=runtime_settings,
+            max_pages=resolved_max_pages,
         )
-    except TMSClientError as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Failed to poll TMS NDRs: {type(exc).__name__}",
-        ) from exc
+    )
+    return JSONResponse(status_code=202, content=initial_state)
 
-    with session_factory() as session:
-        reminder_stats = sweep_no_reply_reminders(
-            session,
-            reminder_after_minutes=runtime_settings.reminder_after_minutes,
-            escalate_after_minutes=runtime_settings.escalate_after_minutes,
-            tenant_api_key=runtime_settings.tms_api_key,
-        )
 
+@router.get("/api/ops/poll/status")
+def get_ops_poll_status(
+    request: Request,
+    _ops_user: str = Depends(require_ops_auth),
+) -> dict[str, Any]:
+    """Return status of the latest manual NDR sync run."""
+    state = getattr(request.app.state, "ops_poll_state", None)
+    if isinstance(state, dict):
+        return state
     return {
-        "poll": poll_stats,
-        "reminders": reminder_stats,
+        "status": "idle",
+        "run_id": None,
+        "started_at": None,
+        "finished_at": None,
+        "max_pages": None,
+        "poll": None,
+        "reminders": None,
+        "error_type": None,
     }
 
 
@@ -697,6 +981,9 @@ async def start_customer_chat(
                     "awb": shipment.awb,
                     "shipment": _serialize_shipment_safe(shipment),
                     "messages": [_serialize_message(m) for m in msgs],
+                    "quick_replies": build_quick_reply_chips(
+                        shipment, existing_conv.language
+                    ),
                 }
 
             try:
@@ -719,6 +1006,7 @@ async def start_customer_chat(
                 "awb": shipment.awb,
                 "shipment": _serialize_shipment_safe(shipment),
                 "messages": [_serialize_message(msg)],
+                "quick_replies": build_quick_reply_chips(shipment, lang),
             }
 
     # Public demo sandbox creation (rate-limited, never queries arbitrary AWBs)
@@ -781,6 +1069,7 @@ async def start_customer_chat(
             "awb": shipment.awb,
             "shipment": _serialize_shipment_safe(shipment),
             "messages": [_serialize_message(msg)],
+            "quick_replies": build_quick_reply_chips(shipment, lang),
         }
 
 
@@ -807,6 +1096,7 @@ def get_customer_chat(conversation_id: str, request: Request) -> dict[str, Any]:
             "conversation": serialize_conversation(conv),
             "shipment": _serialize_shipment_safe(shipment),
             "messages": [_serialize_message(m) for m in msgs],
+            "quick_replies": build_quick_reply_chips(shipment, conv.language),
         }
 
 

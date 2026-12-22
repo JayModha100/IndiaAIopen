@@ -7,7 +7,8 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from app.ledger import compute_api_key_fingerprint
+import app.config as config_module
+from app.ledger import WritebackEntry, compute_api_key_fingerprint
 from app.models import Conversation, Message, PhoneOptOut, Shipment, TimelineEvent
 from app.pii import redact_pii, sanitize_metadata
 
@@ -607,4 +608,135 @@ def get_ops_metrics(session: Session) -> dict[str, Any]:
         "escalated_ops": escalated_ops,
         "closed_abusive": closed_abusive,
         "median_time_to_resolve_seconds": median_resolve,
+    }
+
+
+_HIGH_PRIORITY_REASONS: frozenset[str] = frozenset({"CUSTOMER_REFUSED", "ADDRESS_ISSUE"})
+_MEDIUM_PRIORITY_REASONS: frozenset[str] = frozenset(
+    {"CUSTOMER_REFUSED", "COD_NOT_READY", "ADDRESS_ISSUE"}
+)
+
+
+def compute_rto_risk(
+    shipment: Shipment,
+    *,
+    runtime_settings: config_module.Settings | None = None,
+) -> tuple[str, str]:
+    """Compute transparent rule-based priority tier ('high'|'medium'|'low') and rule reason."""
+    cfg = runtime_settings or config_module.settings
+    attempt_no = shipment.attempt_no or 1
+    reason = str(shipment.reason_code or "UNKNOWN")
+    cod_amount = shipment.cod_amount
+
+    if attempt_no >= cfg.risk_high_min_attempt and reason in _HIGH_PRIORITY_REASONS:
+        return (
+            "high",
+            f"Rule: attempt {attempt_no} >= {cfg.risk_high_min_attempt} with {reason}",
+        )
+    if (
+        cod_amount is not None
+        and cod_amount >= cfg.risk_high_cod_amount
+        and attempt_no >= cfg.risk_high_min_attempt
+    ):
+        return (
+            "high",
+            f"Rule: COD Rs {cod_amount} >= {cfg.risk_high_cod_amount} on attempt {attempt_no}",
+        )
+    if attempt_no >= cfg.risk_medium_min_attempt:
+        return (
+            "medium",
+            f"Rule: repeat delivery attempt {attempt_no} >= {cfg.risk_medium_min_attempt}",
+        )
+    if reason in _MEDIUM_PRIORITY_REASONS:
+        return ("medium", f"Rule: elevated reason code ({reason})")
+    return ("low", f"Rule: attempt {attempt_no} ({reason})")
+
+
+def get_resolution_source(
+    session: Session,
+    conversation: Conversation,
+    shipment: Shipment | None = None,
+) -> str:
+    """Return 'human_ops' if any human_ops message exists, else 'ai_agent' if resolved, else 'pending'."""
+    has_human_ops = (
+        session.query(Message.id)
+        .filter(
+            Message.conversation_id == conversation.id,
+            Message.sender == "human_ops",
+        )
+        .first()
+        is not None
+    )
+    if has_human_ops:
+        return "human_ops"
+    if conversation.state == "resolved":
+        return "ai_agent"
+    if shipment is not None and shipment.status in {"rescued", "rto_confirmed"}:
+        return "ai_agent"
+    return "pending"
+
+
+def get_sanitized_writebacks(
+    session: Session,
+    awb: str,
+    *,
+    tenant_fingerprint: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return sanitized writeback_ledger records for an AWB without PII or secrets."""
+    query = session.query(WritebackEntry).filter(WritebackEntry.awb == awb)
+    if tenant_fingerprint:
+        query = query.filter(WritebackEntry.tenant_fingerprint == tenant_fingerprint)
+    entries = query.order_by(WritebackEntry.id.asc()).all()
+    return [
+        {
+            "intent_type": entry.intent_type,
+            "idempotency_key": entry.idempotency_key,
+            "status": entry.status,
+            "response_status": entry.response_status,
+            "attempts": entry.attempts,
+            "updated_at": entry.updated_at.isoformat() if entry.updated_at else None,
+        }
+        for entry in entries
+    ]
+
+
+def get_ops_breakdowns(session: Session) -> dict[str, Any]:
+    """Compute live reason-code and language breakdowns from persisted shipments/conversations."""
+    reason_counts: dict[str, dict[str, int]] = {}
+    shipments = session.query(Shipment).all()
+    for s in shipments:
+        bucket = reason_counts.setdefault(
+            s.reason_code or "UNKNOWN",
+            {"total": 0, "rescued": 0, "rto_confirmed": 0, "opted_out": 0, "open_or_active": 0},
+        )
+        bucket["total"] += 1
+        if s.status == "rescued":
+            bucket["rescued"] += 1
+        elif s.status == "rto_confirmed":
+            bucket["rto_confirmed"] += 1
+        elif s.status == "opted_out":
+            bucket["opted_out"] += 1
+        else:
+            bucket["open_or_active"] += 1
+
+    lang_counts: dict[str, dict[str, int]] = {}
+    conv_rows = (
+        session.query(Conversation, Shipment)
+        .join(Shipment, Conversation.awb == Shipment.awb)
+        .all()
+    )
+    for conv, ship in conv_rows:
+        lang = conv.language or "en"
+        lb = lang_counts.setdefault(
+            lang, {"conversations": 0, "rescued": 0, "human_takeover": 0}
+        )
+        lb["conversations"] += 1
+        if ship.status == "rescued":
+            lb["rescued"] += 1
+        if conv.human_takeover:
+            lb["human_takeover"] += 1
+
+    return {
+        "by_reason_code": reason_counts,
+        "by_language": lang_counts,
     }
