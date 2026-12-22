@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const CLOSED_STATES = new Set(["resolved", "opted_out", "escalated_ops", "closed_abusive"]);
+  const TERMINAL_STATES = new Set(["resolved", "opted_out", "closed_abusive"]);
   const FAST_POLL_MS = 5000;
   const IDLE_BACKOFF_MS = 120000;
   const SLOW_POLL_MS = 30000;
@@ -32,9 +32,7 @@
   function isConversationTerminal(conversation) {
     if (!conversation) return false;
     if (conversation.opted_out) return true;
-    const st = conversation.state;
-    const takeover = Boolean(conversation.human_takeover);
-    return CLOSED_STATES.has(st) && !(st === "escalated_ops" && takeover);
+    return TERMINAL_STATES.has(conversation.state);
   }
 
   function stopPolling() {
@@ -176,8 +174,11 @@
 
     const state = conversation ? conversation.state : "opened";
     const optedOut = Boolean(conversation && conversation.opted_out);
-    const closed = isConversationTerminal(conversation);
-    activeConversationClosed = closed;
+    const takeover = Boolean(conversation && conversation.human_takeover);
+    const awaitingOpsEscalation = state === "escalated_ops" && !takeover;
+    const terminal = isConversationTerminal(conversation);
+    activeConversationClosed = terminal;
+    const inputDisabled = terminal || awaitingOpsEscalation;
 
     const notice = el("chat-status-notice");
     const input = el("chat-input");
@@ -189,19 +190,24 @@
       input.disabled = true;
       sendBtn.disabled = true;
       stopPolling();
-    } else if (closed) {
+    } else if (terminal) {
       notice.textContent = "This support session is closed (" + state + ").";
       notice.classList.remove("hidden");
       input.disabled = true;
       sendBtn.disabled = true;
       stopPolling();
+    } else if (awaitingOpsEscalation) {
+      notice.textContent = "Escalated to our operations team. Waiting for an ops specialist...";
+      notice.classList.remove("hidden");
+      input.disabled = true;
+      sendBtn.disabled = true;
     } else {
       notice.classList.add("hidden");
       input.disabled = false;
       sendBtn.disabled = false;
     }
 
-    renderQuickReplies(quickReplies, closed);
+    renderQuickReplies(quickReplies, inputDisabled);
   }
 
   async function loadConversation(convId) {

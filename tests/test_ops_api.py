@@ -928,3 +928,109 @@ def test_static_assets_and_script_xss_inert_on_both_pages(tmp_path, monkeypatch)
             assert ops_json["messages"][0]["text"] == xss_msg
     finally:
         _cleanup_app_state()
+
+
+def test_address_update_quick_replies_all_four_languages_and_subsequent_submission(
+    tmp_path, monkeypatch
+) -> None:
+    import json as _json
+    from app.pii import extract_address_fields
+
+    addr_posts: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/v1/pincodes/"):
+            pin = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(
+                200,
+                json={"pincode": pin, "valid": True, "serviceable": True, "city": "Mumbai"},
+            )
+        if request.url.path.endswith("/address"):
+            addr_posts.append(_json.loads(request.content))
+            return httpx.Response(200, json={"status": "updated"})
+        return httpx.Response(404, json={})
+
+    cases = [
+        (
+            "en",
+            "Flat 302, Shanti Apartments, near SBI ATM, 400013",
+            "Yes",
+            "Flat 302, Shanti Apartments",
+        ),
+        (
+            "hinglish",
+            "Flat 302, Shanti Apartments, Reliance Fresh ke paas, pincode 400013",
+            "Haan",
+            "Flat 302, Shanti Apartments",
+        ),
+        (
+            "hi",
+            "Plot 9, Lane 4, Shivaji Colony, Reliance Fresh के पास, पिनकोड 400013",
+            "हाँ",
+            "Plot 9, Lane 4, Shivaji Colony",
+        ),
+        (
+            "ta",
+            "B-17, Green Park Extension, Hanuman temple அருகில், பின்கோடு 400013",
+            "ஆம்",
+            "B-17, Green Park Extension",
+        ),
+    ]
+
+    try:
+        sf, _ = _configure_app(tmp_path, monkeypatch, handler)
+        with TestClient(app) as client:
+            for idx, (lang, full_addr, yes_word, expected_line1) in enumerate(cases, start=1):
+                awb = f"ADDRLANG{idx}"
+                with sf() as s:
+                    ship = upsert_shipment_from_ndr(
+                        s,
+                        _sample_ndr(awb, reason_code="ADDRESS_ISSUE", language=lang, phone=f"+9198000000{idx:02d}"),
+                        tenant_api_key="tenant-ops-key",
+                    )
+                    conv = create_conversation(s, awb, channel="web_chat", language=lang)
+                    add_message(s, conv.id, "agent", "Opener")
+                    chips = build_quick_reply_chips(ship, lang)
+
+                addr_chip = chips[1]
+                # Standalone chip text MUST NOT extract a bogus line1
+                assert extract_address_fields(addr_chip["text"]).line1 is None
+
+                # Turn 1: send quick-reply chip text -> must ask for address/landmark/pincode, NOT store chip as line1
+                r1 = client.post(
+                    f"/api/chat/{conv.id}/messages",
+                    json={"text": addr_chip["text"]},
+                )
+                assert r1.status_code == 200
+                assert r1.json()["state"] == "awaiting_info"
+                assert len(r1.json()["messages"]) == 1
+
+                with sf() as s:
+                    c_after = s.get(Conversation, conv.id)
+                    pending = _json.loads(c_after.pending_action_json or "{}")
+                    assert pending.get("line1") is None
+
+                # Turn 2: submit actual full address in the same language -> asks confirmation
+                r2 = client.post(f"/api/chat/{conv.id}/messages", json={"text": full_addr})
+                assert r2.status_code == 200
+                assert r2.json()["state"] == "awaiting_confirmation"
+
+                # Turn 3: confirm -> resolves and writes expected_line1 to TMS
+                r3 = client.post(f"/api/chat/{conv.id}/messages", json={"text": yes_word})
+                assert r3.status_code == 200
+                assert r3.json()["state"] == "resolved"
+
+            assert len(addr_posts) == 4
+            assert [p["line1"] for p in addr_posts] == [c[3] for c in cases]
+    finally:
+        _cleanup_app_state()
+
+
+def test_chat_js_keeps_polling_during_escalated_ops() -> None:
+    chat_js = (
+        Path(__file__).resolve().parent.parent / "app" / "static" / "js" / "chat.js"
+    ).read_text(encoding="utf-8")
+    # Terminal set stops polling ONLY for truly terminal states, NOT escalated_ops
+    assert 'TERMINAL_STATES = new Set(["resolved", "opted_out", "closed_abusive"])' in chat_js
+    assert "awaitingOpsEscalation" in chat_js
+    assert "Escalated to our operations team" in chat_js

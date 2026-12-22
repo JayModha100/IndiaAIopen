@@ -68,8 +68,8 @@ _ADDR_STRUCT_RE = re.compile(
     r"gali|chowk|layout|extension|extn|park|residency|heights|villa|kunj|bagh)\b"
     r"|\b[a-zA-Z]-\d+\b"
     r"|\b\d{1,4}/[a-zA-Z0-9]+\b"
-    r"|पता|मकान|फ्लैट|प्लॉट|गली|सड़क|सेक्टर|कॉलोनी|नगर|लेन"
-    r"|முகவரி|வீடு|பிளாட்|தெரு|காலனி|நகர்"
+    r"|मकान|फ्लैट|प्लॉट|गली|सड़क|सेक्टर|कॉलोनी|नगर|लेन"
+    r"|வீடு|பிளாட்|தெரு|காலனி|நகர்"
     r")",
     re.IGNORECASE,
 )

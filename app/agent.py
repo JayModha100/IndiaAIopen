@@ -425,6 +425,37 @@ def enforce_no_promise_reply(reply_text: str, lang: str) -> str:
     )
 
 
+_ADDRESS_UPDATE_INTENT_RE = re.compile(
+    r"(?:"
+    r"\b(?:update|change|correct|edit|new|modify|fix)\b.*\b(?:address|delivery\s+address|pata)\b"
+    r"|\b(?:address|delivery\s+address|pata)\b.*\b(?:update|change|correct|edit|wrong|galat|badal(?:na|o|iye)?|dena|bhejna)\b"
+    r"|(?:पता|डिलीवरी\s*पता).*(?:अपडेट|बदल|सही|गलत|देना|भेजना)"
+    r"|(?:अपडेट|बदल|सही|गलत).*(?:पता|डिलीवरी\s*पता)"
+    r"|(?:முகவரி|முகவரியை).*(?:மாற்ற|புதுப்பிக்க|சரி|தவறு|கொடுக்க)"
+    r"|(?:மாற்ற|புதுப்பிக்க|சரி|தவறு).*(?:முகவரி|முகவரியை)"
+    r")",
+    re.IGNORECASE,
+)
+_ADDRESS_DETAIL_HINT_RE = re.compile(
+    r"(?:"
+    r"\d"
+    r"|\b(?:flat|house|h\.?\s*no|plot|street|sector|colony|nagar|lane|cross|block|phase|near|landmark|ke\s+paas)\b"
+    r"|मकान|फ्लैट|प्लॉट|गली|सड़क|सेक्टर|कॉलोनी|नगर|लेन|के\s+पास"
+    r"|வீடு|பிளாட்|தெரு|காலனி|நகர்|அருகில்"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_address_update_intent_only(text: str) -> bool:
+    """Return True when message asks to update address without giving street/pin details."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if _ADDRESS_DETAIL_HINT_RE.search(text):
+        return False
+    return bool(_ADDRESS_UPDATE_INTENT_RE.search(text))
+
+
 def _is_opt_out_message(text: str) -> bool:
     lowered = text.lower().strip()
     if any(phrase in lowered for phrase in _EXPLICIT_OPT_OUT_PHRASES):
@@ -1315,7 +1346,52 @@ async def handle_customer_message(
             ),
         )
 
-    # Fast-Path 4: Local Address & Pincode Handling (Zero Address PII to LLM)
+    # Fast-Path 4a: Address-update intent without address details (checked BEFORE extract_address_fields)
+    if _is_address_update_intent_only(text):
+        _save_pending_action(
+            conversation,
+            {
+                "action": "address_draft",
+                "line1": (
+                    pending_action.get("line1")
+                    if pending_action and pending_action.get("action") in {"address_draft", "address_update"}
+                    else None
+                ),
+                "landmark": (
+                    pending_action.get("landmark")
+                    if pending_action and pending_action.get("action") in {"address_draft", "address_update"}
+                    else None
+                ),
+                "pincode": (
+                    pending_action.get("pincode")
+                    if pending_action and pending_action.get("action") in {"address_draft", "address_update"}
+                    else None
+                ),
+                "pincode_verified": (
+                    bool(pending_action.get("pincode_verified"))
+                    if pending_action and pending_action.get("action") in {"address_draft", "address_update"}
+                    else False
+                ),
+            },
+        )
+        conversation.state = "awaiting_info"
+        session.commit()
+        return _save_agent_reply(
+            session,
+            conversation,
+            detected_lang,
+            _msg(
+                detected_lang,
+                {
+                    "en": "Please share your updated delivery address (house/flat number, landmark, and 6-digit pincode).",
+                    "hinglish": "Kripya apna naya address (house/flat number, landmark aur 6-digit pincode) batayein.",
+                    "hi": "कृपया अपना नया पता (मकान/फ्लैट नंबर, लैंडमार्क और 6-अंकीय पिनकोड) बताएं।",
+                    "ta": "தயவுசெய்து உங்கள் புதிய முகவரியை (வீடு/பிளாட் எண், அருகிலுள்ள அடையாளம் மற்றும் 6 இலக்க பின்கோடு) அனுப்பவும்.",
+                },
+            ),
+        )
+
+    # Fast-Path 4b: Local Address & Pincode Handling (Zero Address PII to LLM)
     parsed_addr = extract_address_fields(text)
     has_addr_fields = any(
         (
