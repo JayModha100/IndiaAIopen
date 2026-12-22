@@ -9,13 +9,17 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
+from app import reply_templates as templates
+from app.reply_templates import (
+    enforce_no_promise_reply, generate_opener, has_banned_promise, normalize_language,
+)
+from app.privacy_policy import is_phone_input, prepare_llm_payload
 from app.config import settings
 from app.llm_client import GeminiLLMClient
 from app.models import Conversation, Message, Shipment
 from app.pii import (
     ParsedAddress,
     extract_address_fields,
-    is_safe_for_llm,
     merge_address_fields,
 )
 from app.state_store import (
@@ -34,7 +38,6 @@ from app.validators import get_valid_reattempt_dates, validate_reattempt
 
 logger = logging.getLogger(__name__)
 
-VALID_LANGUAGES: frozenset[str] = frozenset({"en", "hinglish", "hi", "ta"})
 
 
 class MissingEvalCredentialError(ValueError):
@@ -160,6 +163,8 @@ _ABUSE_PATTERNS = (
 )
 
 _NO_PROMISE_PATTERNS = (
+    "reimburs", "waiv", "shipping charge", "delivery on us", "delivery is on us",
+    "compensat", "मुफ्त", "मुआवजा", "पैसे वापस", "பணம் திரும்ப", "இழப்பீடு",
     "discount",
     "% off",
     "refund",
@@ -328,17 +333,6 @@ _RTO_RE = re.compile(
     re.IGNORECASE,
 )
 
-_FORBIDDEN_PROMISE_REPLY_RE = re.compile(
-    r"(?:"
-    r"(?:we\s+will|we'll|i\s+will|can\s+give|approved|issuing|offering)\s+(?:you\s+)?(?:a\s+)?(?:refund|discount|cashback|free\s+delivery)"
-    r"|\b\d+%\s*(?:off|discount)\b"
-    r"|छूट\s*देंगे|रिफंड\s*देंगे|फ्री\s*डिलीवरी\s*देंगे"
-    r"|தள்ளுபடி\s*தருகிறோம்|பணம்\s*திருப்பி\s*தருகிறோம்"
-    r")",
-    re.IGNORECASE,
-)
-
-
 def _now_ist(now_ist: datetime | None = None) -> datetime:
     tz = ZoneInfo(settings.app_timezone)
     if now_ist is None:
@@ -346,16 +340,6 @@ def _now_ist(now_ist: datetime | None = None) -> datetime:
     if now_ist.tzinfo is None:
         return now_ist.replace(tzinfo=tz)
     return now_ist.astimezone(tz)
-
-
-def normalize_language(language: str | None) -> str:
-    """Return normalized preferred language, defaulting to English."""
-    if not language:
-        return "en"
-    lowered = language.strip().lower()
-    if lowered in VALID_LANGUAGES:
-        return lowered
-    return "en"
 
 
 def detect_language(text: str, current_lang: str = "en") -> str:
@@ -376,73 +360,6 @@ def detect_language(text: str, current_lang: str = "en") -> str:
         return base_lang
 
     return "en"
-
-
-def generate_opener(shipment: Shipment, language: str | None = None) -> str:
-    """Generate a tailored, polite WhatsApp-style opener for the NDR reason_code."""
-    lang = normalize_language(language or shipment.preferred_language)
-    brand = shipment.brand or "Dellivery partner"
-    awb = shipment.awb
-    reason = shipment.reason_code
-
-    openers: dict[str, dict[str, str]] = {
-        "CUSTOMER_NOT_REACHABLE": {
-            "en": f"Hi! Your {brand} COD order ({awb}) could not be delivered as you were unreachable. Which date (today to +3 days, Mon–Sat) and slot (morning/afternoon/evening) works for a re-attempt?",
-            "hinglish": f"Namaste! Aapka {brand} COD order ({awb}) call/door par sampark na hone ke karan deliver nahi ho paya. Re-attempt ke liye kaunsi date aur slot (subah/dopahar/shaam) sahi rahega?",
-            "hi": f"नमस्ते! आपका {brand} COD ऑर्डर ({awb}) संपर्क न हो पाने के कारण डिलीवर नहीं हो सका। पुनः डिलीवरी के लिए कृपया तिथि और समय (सुबह/दोपहर/शाम) बताएं।",
-            "ta": f"வணக்கம்! உங்கள் {brand} COD ஆர்டர் ({awb}) தொடர்பு கொள்ள முடியாததால் டெலிவரி செய்யப்படவில்லை. மறு முயற்சிக்கு எந்த தேதி மற்றும் நேரம் (காலை/மதியம்/மாலை) வசதியாக இருக்கும்?",
-        },
-        "FUTURE_DELIVERY_REQUESTED": {
-            "en": f"Hi! Your {brand} COD order ({awb}) is on hold for a future delivery. Please share your preferred date (today to +3 days, Mon–Sat) and slot (morning/afternoon/evening).",
-            "hinglish": f"Namaste! Aapke {brand} COD order ({awb}) ke liye aapne baad ki delivery maangi thi. Kripya apni pasand ki date aur slot (subah/dopahar/shaam) batayein.",
-            "hi": f"नमस्ते! आपके {brand} COD ऑर्डर ({awb}) की डिलीवरी आगे के लिए रोकी गई है। कृपया नई तिथि और समय (सुबह/दोपहर/शाम) बताएं।",
-            "ta": f"வணக்கம்! உங்கள் {brand} COD ஆர்டர் ({awb}) பின்னர் டெலிவரிக்காக நிறுத்தப்பட்டுள்ளது. விருப்பமான தேதி மற்றும் நேரத்தை (காலை/மதியம்/மாலை) தெரிவிக்கவும்.",
-        },
-        "ADDRESS_ISSUE": {
-            "en": f"Hi! We had an address issue delivering your {brand} order ({awb}). Please share your updated house/flat no., landmark, and 6-digit pincode so we can schedule delivery.",
-            "hinglish": f"Namaste! Aapke {brand} order ({awb}) ke address mein dikkat aayi hai. Kripya apna sahi house/flat no., landmark aur 6-digit pincode batayein.",
-            "hi": f"नमस्ते! आपके {brand} ऑर्डर ({awb}) के पते में समस्या के कारण डिलीवरी नहीं हो सकी। कृपया पूरा पता (मकान/फ्लैट नंबर), लैंडमार्क और 6-अंकीय पिनकोड साझा करें।",
-            "ta": f"வணக்கம்! உங்கள் {brand} ஆர்டர் ({awb}) முகவரி பிரச்சனையால் டெலிவரி ஆகவில்லை. சரியான வீடு/பிளாட் எண், அருகிலுள்ள அடையாளம் மற்றும் 6 இலக்க பின்கோடு அனுப்பவும்.",
-        },
-        "COD_NOT_READY": {
-            "en": f"Hi! Delivery of your {brand} COD order ({awb}) was missed as cash wasn't ready. Would you like to switch to prepaid online payment, or pick a new date and slot?",
-            "hinglish": f"Namaste! Aapke {brand} COD order ({awb}) ke liye cash ready nahi tha. Kya aap online prepaid payment karna chahenge ya naya delivery slot schedule karein?",
-            "hi": f"नमस्ते! आपके {brand} COD ऑर्डर ({awb}) के लिए नकद तैयार न होने से डिलीवरी नहीं हो पाई। क्या आप ऑनलाइन प्रीपेड भुगतान करना चाहेंगे या नई डिलीवरी स्लॉट चुनें?",
-            "ta": f"வணக்கம்! உங்கள் {brand} COD ஆர்டர் ({awb}) பணம் தயாராக இல்லாததால் டெலிவரி ஆகவில்லை. ஆன்லைன் ப்ரீபெய்ட் முறையில் செலுத்த விரும்புகிறீர்களா அல்லது புதிய தேதி/நேரம் வேண்டுமா?",
-        },
-        "CUSTOMER_REFUSED": {
-            "en": f"Hi! Your {brand} COD order ({awb}) was marked as refused at delivery. Please confirm if you'd like a re-attempt (share date & slot) or if we should cancel and return (RTO) it.",
-            "hinglish": f"Namaste! Aapka {brand} COD order ({awb}) delivery par refuse mark hua hai. Kripya batayein: kya aapko re-attempt chahiye ya order cancel/return (RTO) karein?",
-            "hi": f"नमस्ते! आपका {brand} COD ऑर्डर ({awb}) डिलीवरी पर अस्वीकृत दर्ज हुआ है। कृपया बताएं कि क्या आप पुनः डिलीवरी चाहते हैं या इसे रद्द/वापस (RTO) करें?",
-            "ta": f"வணக்கம்! உங்கள் {brand} COD ஆர்டர் ({awb}) டெலிவரியில் மறுக்கப்பட்டதாக பதிவாகியுள்ளது. மறு முயற்சி வேண்டுமா அல்லது ஆர்டரை ரத்து/திருப்பி (RTO) அனுப்பலாமா?",
-        },
-    }
-    templates = openers.get(reason, openers["CUSTOMER_NOT_REACHABLE"])
-    return templates.get(lang, templates["en"])
-
-
-def _msg(lang: str, mapping: dict[str, str]) -> str:
-    return mapping.get(lang, mapping["en"])
-
-
-def has_banned_promise(reply_text: str) -> bool:
-    """Return True if reply text violates the no-refund/discount/free-delivery guardrail."""
-    return bool(_FORBIDDEN_PROMISE_REPLY_RE.search(reply_text))
-
-
-def enforce_no_promise_reply(reply_text: str, lang: str) -> str:
-    """Block any reply that promises a refund, discount, cashback, or free delivery."""
-    if not has_banned_promise(reply_text):
-        return reply_text
-    return _msg(
-        lang,
-        {
-            "en": "I cannot offer discounts, refunds, or free delivery. Would you like to schedule a re-attempt, switch to prepaid, or return (RTO) the order?",
-            "hinglish": "Main discount, refund ya free delivery nahi de sakta. Kya aap re-attempt schedule karna chahenge ya order return (RTO) karein?",
-            "hi": "मैं छूट, रिफंड या मुफ्त डिलीवरी की पेशकश नहीं कर सकता। क्या आप पुनः डिलीवरी शेड्यूल करना चाहेंगे या ऑर्डर वापस (RTO) करें?",
-            "ta": "தள்ளுபடி, பணம் திருப்பித் தருதல் அல்லது இலவச டெலிவரி வழங்க முடியாது. மறு முயற்சி அல்லது ஆர்டர் திருப்பி அனுப்புதல் (RTO) செய்யலாமா?",
-        },
-    )
 
 
 _ADDRESS_UPDATE_INTENT_RE = re.compile(
@@ -496,7 +413,7 @@ def _is_abuse_message(text: str) -> bool:
 
 def _is_no_promise_request(text: str) -> bool:
     lowered = text.lower()
-    return any(pat in lowered for pat in _NO_PROMISE_PATTERNS)
+    return bool(re.search(r"%\s*off\b", lowered)) or any(pat in lowered for pat in _NO_PROMISE_PATTERNS)
 
 
 def _normalize_confirmation_text(text: str) -> str:
@@ -604,67 +521,6 @@ def _save_agent_reply(
     return [safe_reply]
 
 
-def _reply_valid_dates_prompt(lang: str, valid_dates: list[str], reason_msg: str = "") -> str:
-    dates_str = ", ".join(valid_dates)
-    prefix = f"{reason_msg} " if reason_msg else ""
-    return _msg(
-        lang,
-        {
-            "en": f"{prefix}Please pick a valid IST delivery date (today to +3 days, excluding Sunday): {dates_str}, along with a slot (morning, afternoon, or evening).",
-            "hinglish": f"{prefix}Kripya Sunday chhodkar valid delivery date chunein ({dates_str}) aur slot batayein (subah, dopahar, ya shaam).",
-            "hi": f"{prefix}कृपया रविवार छोड़कर मान्य डिलीवरी तिथि ({dates_str}) और समय (सुबह, दोपहर या शाम) चुनें।",
-            "ta": f"{prefix}ஞாயிறு தவிர்த்து சரியான தேதி ({dates_str}) மற்றும் நேரத்தை (காலை, மதியம் அல்லது மாலை) தேர்வு செய்யவும்.",
-        },
-    )
-
-
-def _reply_ask_confirmation(lang: str, action: dict[str, Any]) -> str:
-    act = action.get("action")
-    if act == "reattempt":
-        d = action["date_str"]
-        s = action["slot"]
-        return _msg(
-            lang,
-            {
-                "en": f"Please confirm: should I schedule your re-attempt for {d} ({s})?",
-                "hinglish": f"Kripya confirm karein: kya main aapki delivery {d} ({s}) ke liye schedule kar doon?",
-                "hi": f"कृपया पुष्टि करें: क्या मैं आपकी पुनः डिलीवरी {d} ({s}) के लिए शेड्यूल कर दूँ?",
-                "ta": f"தயவுசெய்து உறுதிப்படுத்தவும்: {d} ({s}) அன்று மறு முயற்சி அமைக்கலாமா?",
-            },
-        )
-    if act == "address_update":
-        pin = action["pincode"]
-        lm = action.get("landmark") or ""
-        return _msg(
-            lang,
-            {
-                "en": f"Please confirm updating your delivery address (landmark: {lm}, pincode: {pin}) and scheduling re-attempt?",
-                "hinglish": f"Kripya confirm karein: kya main updated address (landmark: {lm}, pincode: {pin}) save kar doon?",
-                "hi": f"कृपया पुष्टि करें: क्या मैं नया पता (लैंडमार्क: {lm}, पिनकोड: {pin}) अपडेट कर दूँ?",
-                "ta": f"தயவுசெய்து உறுதிப்படுத்தவும்: புதுப்பிக்கப்பட்ட முகவரி (அடையாளம்: {lm}, பின்கோடு: {pin}) சேமிக்கலாமா?",
-            },
-        )
-    if act == "prepaid":
-        return _msg(
-            lang,
-            {
-                "en": "Please confirm: would you like me to switch this shipment to prepaid online payment?",
-                "hinglish": "Kripya confirm karein: kya main is order ko prepaid online payment mein badal doon?",
-                "hi": "कृपया पुष्टि करें: क्या मैं इस ऑर्डर को प्रीपेड ऑनलाइन भुगतान में बदल दूँ?",
-                "ta": "தயவுசெய்து உறுதிப்படுத்தவும்: இந்த ஆர்டரை ஆன்லைன் ப்ரீபெய்டாக மாற்றலாமா?",
-            },
-        )
-    return _msg(
-        lang,
-        {
-            "en": "Please confirm: should I cancel this order and mark it for Return-to-Origin (RTO)?",
-            "hinglish": "Kripya confirm karein: kya main is order ko cancel karke RTO mark kar doon?",
-            "hi": "कृपया पुष्टि करें: क्या मैं इस ऑर्डर को रद्द करके वापस (RTO) दर्ज कर दूँ?",
-            "ta": "தயவுசெய்து உறுதிப்படுத்தவும்: இந்த ஆர்டரை ரத்து செய்து திருப்பி அனுப்ப (RTO) பதிவு செய்யலாமா?",
-        },
-    )
-
-
 async def _execute_confirmed_action(
     session: Session,
     tms_client: TMSClient,
@@ -682,7 +538,7 @@ async def _execute_confirmed_action(
         slot = str(pending_action.get("slot") or "")
         try:
             validate_reattempt(date_str, slot, now_ist=now_ist)
-        except ValueError as exc:
+        except ValueError:
             _save_pending_action(conversation, None)
             conversation.state = "awaiting_info"
             session.commit()
@@ -691,7 +547,7 @@ async def _execute_confirmed_action(
                 session,
                 conversation,
                 lang,
-                _reply_valid_dates_prompt(lang, valid_dates, str(exc)),
+                templates.valid_dates_prompt(lang, valid_dates),
             )
 
     try:
@@ -757,15 +613,7 @@ async def _execute_confirmed_action(
                 session,
                 conversation,
                 lang,
-                _msg(
-                    lang,
-                    {
-                        "en": "Please let me know how you'd like to proceed with your delivery.",
-                        "hinglish": "Kripya batayein ki aap apni delivery kaise aage badhana chahenge.",
-                        "hi": "कृपया बताएं कि आप अपनी डिलीवरी को कैसे आगे बढ़ाना चाहते हैं।",
-                        "ta": "உங்கள் டெலிவரியை எப்படி தொடர விரும்புகிறீர்கள் என தெரிவிக்கவும்.",
-                    },
-                ),
+                templates.clarify_delivery(lang),
             )
     except (TMSClientError, ValueError, Exception) as exc:
         # Correction 1: keep pending_action, do not resolve, append failure, escalate to ops
@@ -791,15 +639,7 @@ async def _execute_confirmed_action(
             session,
             conversation,
             lang,
-            _msg(
-                lang,
-                {
-                    "en": "Your request is not confirmed yet due to a temporary system delay. Our operations team has been notified to complete it for you.",
-                    "hinglish": "System delay ke karan aapka request abhi confirm nahi hua hai. Humari operations team ko notify kar diya gaya hai.",
-                    "hi": "तकनीकी देरी के कारण आपका अनुरोध अभी पक्का नहीं हो पाया है। हमारी ऑपरेशंस टीम इसे पूरा करने के लिए सूचित कर दी गई है।",
-                    "ta": "தற்காலிக தாமதம் காரணமாக உங்கள் கோரிக்கை இன்னும் உறுதிப்படுத்தப்படவில்லை. எங்கள் செயல்பாட்டுக் குழுவிற்கு தகவல் அளிக்கப்பட்டுள்ளது.",
-                },
-            ),
+            templates.escalated_ops(lang),
         )
 
     # Confirmed 2xx write-back succeeded
@@ -820,34 +660,8 @@ async def _execute_confirmed_action(
         metadata={"action": outcome_action, "shipment_status": target_status},
     )
 
-    confirm_replies = {
-        "reattempt": {
-            "en": f"Confirmed! Your {shipment.brand or 'order'} ({shipment.awb}) re-attempt is scheduled for {pending_action.get('date_str')} ({pending_action.get('slot')}).",
-            "hinglish": f"Confirm ho gaya! Aapka order ({shipment.awb}) {pending_action.get('date_str')} ({pending_action.get('slot')}) ko re-attempt ke liye schedule ho gaya hai.",
-            "hi": f"पुष्टि हो गई! आपका ऑर्डर ({shipment.awb}) {pending_action.get('date_str')} ({pending_action.get('slot')}) के लिए री-अटेम्प्ट शेड्यूल हो गया है।",
-            "ta": f"உறுதி செய்யப்பட்டது! உங்கள் ஆர்டர் ({shipment.awb}) {pending_action.get('date_str')} ({pending_action.get('slot')}) மறு முயற்சிக்கு பதிவு செய்யப்பட்டது.",
-        },
-        "address_update": {
-            "en": f"Confirmed! Your updated delivery address for {shipment.awb} has been saved.",
-            "hinglish": f"Confirm ho gaya! Order {shipment.awb} ka updated address save ho gaya hai.",
-            "hi": f"पुष्टि हो गई! ऑर्डर {shipment.awb} का नया पता अपडेट कर दिया गया है।",
-            "ta": f"உறுதி செய்யப்பட்டது! ஆர்டர் {shipment.awb} க்கான புதிய முகவரி சேமிக்கப்பட்டது.",
-        },
-        "prepaid": {
-            "en": f"Confirmed! Your order ({shipment.awb}) has been switched to prepaid online payment.",
-            "hinglish": f"Confirm ho gaya! Aapka order ({shipment.awb}) prepaid online payment mein update ho gaya hai.",
-            "hi": f"पुष्टि हो गई! आपका ऑर्डर ({shipment.awb}) प्रीपेड ऑनलाइन भुगतान में बदल दिया गया है।",
-            "ta": f"உறுதி செய்யப்பட்டது! உங்கள் ஆர்டர் ({shipment.awb}) ஆன்லைன் ப்ரீபெய்டாக மாற்றப்பட்டது.",
-        },
-        "rto": {
-            "en": f"Confirmed! Your order ({shipment.awb}) has been cancelled and marked for return (RTO).",
-            "hinglish": f"Confirm ho gaya! Aapka order ({shipment.awb}) cancel karke RTO mark kar diya gaya hai.",
-            "hi": f"पुष्टि हो गई! आपका ऑर्डर ({shipment.awb}) रद्द करके वापसी (RTO) के लिए दर्ज कर दिया गया है।",
-            "ta": f"உறுதி செய்யப்பட்டது! உங்கள் ஆர்டர் ({shipment.awb}) ரத்து செய்யப்பட்டு திருப்பி அனுப்ப (RTO) பதிவு செய்யப்பட்டது.",
-        },
-    }
     return _save_agent_reply(
-        session, conversation, lang, _msg(lang, confirm_replies[outcome_action])
+        session, conversation, lang, templates.completed(lang, shipment, outcome_action, pending_action)
     )
 
 
@@ -878,7 +692,7 @@ async def _handle_address_flow(
             session,
             awb=shipment.awb,
             event_type="pincode_rejected",
-            summary=f"Rejected invalid pincode format ({parsed.invalid_pincode})",
+            summary="Pincode validation completed",
             conversation_id=conversation.id,
             metadata={"reason": "invalid_format"},
         )
@@ -898,15 +712,7 @@ async def _handle_address_flow(
             session,
             conversation,
             lang,
-            _msg(
-                lang,
-                {
-                    "en": f"The pincode '{parsed.invalid_pincode}' appears invalid. Please share a valid 6-digit Indian pincode.",
-                    "hinglish": f"Pincode '{parsed.invalid_pincode}' sahi nahi lag raha (5 digits). Kripya sahi 6-digit pincode batayein.",
-                    "hi": f"पिनकोड '{parsed.invalid_pincode}' अमान्य है। कृपया 6 अंकों का सही पिनकोड साझा करें।",
-                    "ta": f"பின்கோடு '{parsed.invalid_pincode}' தவறானது. தயவுசெய்து சரியான 6 இலக்க பின்கோடை அனுப்பவும்.",
-                },
-            ),
+            templates.invalid_pincode(lang, parsed.invalid_pincode),
         )
 
     # 2) Valid 6-digit pincode present -> check serviceability if not yet verified
@@ -943,15 +749,7 @@ async def _handle_address_flow(
                 session,
                 conversation,
                 lang,
-                _msg(
-                    lang,
-                    {
-                        "en": "We could not verify pincode serviceability right now. Our operations team will follow up shortly.",
-                        "hinglish": "Abhi pincode check nahi ho paya. Humari operations team aapse jaldi sampark karegi.",
-                        "hi": "अभी पिनकोड सेवा जांच नहीं हो पाई। हमारी ऑपरेशंस टीम जल्द ही आपसे संपर्क करेगी।",
-                        "ta": "பின்கோடு சேவையை இப்போது சரிபார்க்க முடியவில்லை. எங்கள் குழு விரைவில் தொடர்பு கொள்ளும்.",
-                    },
-                ),
+                templates.pincode_check_failed(lang),
             )
 
         if not pin_info.get("valid", False) or not pin_info.get("serviceable", False):
@@ -959,9 +757,9 @@ async def _handle_address_flow(
                 session,
                 awb=shipment.awb,
                 event_type="pincode_rejected",
-                summary=f"Pincode {merged.pincode} is not serviceable",
+                summary="Pincode validation completed",
                 conversation_id=conversation.id,
-                metadata={"pincode": merged.pincode, "serviceable": False},
+                metadata={"serviceable": False},
             )
             _save_pending_action(
                 conversation,
@@ -979,24 +777,16 @@ async def _handle_address_flow(
                 session,
                 conversation,
                 lang,
-                _msg(
-                    lang,
-                    {
-                        "en": f"Sorry, we do not deliver to pincode {merged.pincode}. Please share another serviceable 6-digit pincode or let me know if you'd like to return (RTO) the order.",
-                        "hinglish": f"Maaf kijiye, pincode {merged.pincode} par delivery available nahi hai. Kripya koi doosra serviceable 6-digit pincode dein ya batayein agar order return (RTO) karna hai.",
-                        "hi": f"क्षमा करें, पिनकोड {merged.pincode} पर डिलीवरी उपलब्ध नहीं है। कृपया कोई अन्य 6-अंकीय पिनकोड दें या बताएं कि क्या ऑर्डर वापस (RTO) करना है।",
-                        "ta": f"மன்னிக்கவும், பின்கோடு {merged.pincode} பகுதிக்கு டெலிவரி இல்லை. வேறு 6 இலக்க பின்கோடு தரவும் அல்லது ஆர்டரை திருப்பி (RTO) அனுப்பலாமா?",
-                    },
-                ),
+                templates.unserviceable_pincode(lang, merged.pincode),
             )
 
         append_timeline_event(
             session,
             awb=shipment.awb,
             event_type="pincode_checked",
-            summary=f"Pincode {merged.pincode} verified serviceable",
+            summary="Pincode validation completed",
             conversation_id=conversation.id,
-            metadata={"pincode": merged.pincode, "serviceable": True},
+            metadata={"serviceable": True},
         )
         pincode_verified = True
 
@@ -1014,7 +804,7 @@ async def _handle_address_flow(
         conversation.state = "awaiting_confirmation"
         session.commit()
         return _save_agent_reply(
-            session, conversation, lang, _reply_ask_confirmation(lang, ready_action)
+            session, conversation, lang, templates.ask_confirmation(lang, ready_action)
         )
 
     # Save partial draft and ask for the specific missing piece
@@ -1036,44 +826,20 @@ async def _handle_address_flow(
             session,
             conversation,
             lang,
-            _msg(
-                lang,
-                {
-                    "en": "Please share your house/flat number and street/colony name.",
-                    "hinglish": "Kripya apna house/flat number aur street/colony ka naam batayein.",
-                    "hi": "कृपया अपना मकान/फ्लैट नंबर और कॉलोनी/गली का नाम बताएं।",
-                    "ta": "தயவுசெய்து உங்கள் வீடு/பிளாட் எண் மற்றும் தெரு/காலனி பெயரை தெரிவிக்கவும்.",
-                },
-            ),
+            templates.missing_street(lang),
         )
     if not merged.landmark:
         return _save_agent_reply(
             session,
             conversation,
             lang,
-            _msg(
-                lang,
-                {
-                    "en": "Got the address. Please also share a nearby landmark.",
-                    "hinglish": "Address mil gaya. Kripya paas ka koi landmark bhi batayein.",
-                    "hi": "पता मिल गया है। कृपया पास का कोई लैंडमार्क भी बताएं।",
-                    "ta": "முகவரி கிடைத்தது. அருகிலுள்ள ஒரு அடையாளத்தையும் (landmark) தெரிவிக்கவும்.",
-                },
-            ),
+            templates.missing_landmark(lang),
         )
     return _save_agent_reply(
         session,
         conversation,
         lang,
-        _msg(
-            lang,
-            {
-                "en": "Please share your 6-digit delivery pincode.",
-                "hinglish": "Kripya apna 6-digit delivery pincode batayein.",
-                "hi": "कृपया अपना 6 अंकों का पिनकोड बताएं।",
-                "ta": "தயவுசெய்து உங்கள் 6 இலக்க பின்கோடை தெரிவிக்கவும்.",
-            },
-        ),
+        templates.missing_pincode(lang),
     )
 
 
@@ -1108,12 +874,12 @@ async def handle_customer_message(
         return []
 
     # Guard 2: Persist & redact customer message, detect language (before takeover so STOP works!)
-    customer_msg = add_message(session, conversation_id, "customer", text)
+    add_message(session, conversation_id, "customer", text)
     append_timeline_event(
         session,
         awb=shipment.awb,
         event_type="customer_replied",
-        summary=f"Customer replied: {customer_msg.redacted_text}",
+        summary="Customer message received",
         conversation_id=conversation.id,
     )
 
@@ -1130,15 +896,7 @@ async def handle_customer_message(
             api_key = None
             has_credential = False
 
-        stop_confirm_text = _msg(
-            detected_lang,
-            {
-                "en": "You have been opted out. We will not send you any further messages.",
-                "hinglish": "Aapko opt-out kar diya gaya hai. Ab aapko koi aur message nahi bheja jayega.",
-                "hi": "आपको ऑप्ट-आउट कर दिया गया है। अब आपको आगे कोई संदेश नहीं भेजा जाएगा।",
-                "ta": "நீங்கள் விலக்கப்பட்டுள்ளீர்கள். இனி உங்களுக்கு எந்த செய்தியும் அனுப்பப்படாது.",
-            },
-        )
+        stop_confirm_text = templates.opt_out(detected_lang)
         replies = _save_agent_reply(session, conversation, detected_lang, stop_confirm_text)
 
         now_utc = datetime.now(timezone.utc)
@@ -1227,15 +985,7 @@ async def handle_customer_message(
             session,
             conversation,
             detected_lang,
-            _msg(
-                detected_lang,
-                {
-                    "en": "I understand your frustration and apologize for the inconvenience. I'm closing this chat now — if you need assistance, please contact our support desk.",
-                    "hinglish": "Aapki pareshani ke liye maaf kijiye. Main yeh chat yahin band kar raha hoon — madad ke liye aap humari support team se sampark kar sakte hain.",
-                    "hi": "आपकी असुविधा के लिए क्षमा चाहते हैं। मैं यह चैट यहीं बंद कर रहा हूँ — सहायता के लिए आप हमारी सपोर्ट टीम से संपर्क कर सकते हैं।",
-                    "ta": "உங்கள் சிரமத்திற்கு வருந்துகிறோம். இந்த உரையாடலை இத்துடன் முடிக்கிறேன் — உதவிக்கு எங்கள் ஆதரவு குழுவைத் தொடர்பு கொள்ளலாம்.",
-                },
-            ),
+            templates.close_politely(detected_lang),
         )
 
     pending_action = _load_pending_action(conversation)
@@ -1248,15 +998,7 @@ async def handle_customer_message(
                 session,
                 conversation,
                 detected_lang,
-                _msg(
-                    detected_lang,
-                    {
-                        "en": f"Your shipment ({shipment.awb}) has already been updated. Please share any new change if needed.",
-                        "hinglish": f"Aapka order ({shipment.awb}) pehle hi update ho chuka hai. Agar koi naya badlav chahiye toh batayein.",
-                        "hi": f"आपका ऑर्डर ({shipment.awb}) पहले ही अपडेट हो चुका है। यदि कोई नया बदलाव चाहिए तो बताएं।",
-                        "ta": f"உங்கள் ஆர்டர் ({shipment.awb}) ஏற்கனவே புதுப்பிக்கப்பட்டுள்ளது. புதிய மாற்றம் வேண்டுமெனில் தெரிவிக்கவும்.",
-                    },
-                ),
+                templates.already_updated(detected_lang, shipment),
             )
         conversation.state = "awaiting_info"
         conversation.resolved_at = None
@@ -1295,15 +1037,7 @@ async def handle_customer_message(
                 session,
                 conversation,
                 detected_lang,
-                _msg(
-                    detected_lang,
-                    {
-                        "en": "Could you please share the specific date/slot, address, or action you would like to confirm?",
-                        "hinglish": "Kripya batayein ki aap kaunsi date/slot, address ya option confirm karna chahte hain?",
-                        "hi": "कृपया बताएं कि आप कौनसी तिथि/समय, पता या विकल्प कन्फर्म करना चाहते हैं?",
-                        "ta": "எந்த தேதி/நேரம், முகவரி அல்லது விருப்பத்தை உறுதிப்படுத்த விரும்புகிறீர்கள் என தெரிவிக்கவும்.",
-                    },
-                ),
+                templates.nothing_to_confirm(detected_lang),
             )
 
         if _is_pure_negation(text):
@@ -1314,15 +1048,7 @@ async def handle_customer_message(
                 session,
                 conversation,
                 detected_lang,
-                _msg(
-                    detected_lang,
-                    {
-                        "en": "No problem — nothing was updated yet. Please tell me what you'd prefer instead.",
-                        "hinglish": "Koi baat nahi — abhi kuch update nahi hua hai. Kripya batayein aapko kya badlav chahiye.",
-                        "hi": "कोई बात नहीं — अभी कुछ अपडेट नहीं किया गया है। कृपया बताएं कि आप क्या बदलाव चाहते हैं।",
-                        "ta": "பரவாயில்லை — இன்னும் எதுவும் மாற்றப்படவில்லை. நீங்கள் விரும்பும் மாற்றத்தைத் தெரிவிக்கவும்.",
-                    },
-                ),
+                templates.declined(detected_lang),
             )
 
         # Incompatible cancellation affirmation or explicit RTO switch discards prior pending action
@@ -1360,15 +1086,7 @@ async def handle_customer_message(
             session,
             conversation,
             detected_lang,
-            _msg(
-                detected_lang,
-                {
-                    "en": "Please tell me the delivery date & slot, updated address, prepaid option, or cancellation you'd like.",
-                    "hinglish": "Kripya apni delivery date aur slot, naya address, prepaid option ya cancel request batayein.",
-                    "hi": "कृपया अपनी डिलीवरी तिथि/समय, नया पता, प्रीपेड या रद्द करने का विकल्प बताएं।",
-                    "ta": "உங்கள் டெலிவரி தேதி/நேரம், புதிய முகவரி, ப்ரீபெய்ட் அல்லது ரத்து விருப்பத்தை தெரிவிக்கவும்.",
-                },
-            ),
+            templates.ask_preference(detected_lang),
         )
 
     # Fast-Path 5: No-Promise Guardrail (checked early)
@@ -1387,16 +1105,11 @@ async def handle_customer_message(
             session,
             conversation,
             detected_lang,
-            _msg(
-                detected_lang,
-                {
-                    "en": "I cannot offer any refund, discount, or free delivery. Would you like to schedule a re-attempt (or pay online), or should I mark it for return (RTO)?",
-                    "hinglish": "Main koi discount, refund ya free delivery nahi de sakta. Kya aap re-attempt schedule karna chahenge ya order return (RTO) kar dein?",
-                    "hi": "मैं कोई छूट, रिफंड या मुफ्त डिलीवरी नहीं दे सकता। क्या आप पुनः डिलीवरी चाहते हैं या ऑर्डर वापस (RTO) करें?",
-                    "ta": "நான் எந்த தள்ளுபடியோ, பணம் திரும்பப் பெறுதலோ அல்லது இலவச டெலிவரியோ வழங்க முடியாது. மறு முயற்சி செய்யலாமா அல்லது ஆர்டரை திருப்பி (RTO) அனுப்பலாமா?",
-                },
-            ),
+            templates.no_promise(detected_lang),
         )
+
+    if is_phone_input(text):
+        return _save_agent_reply(session, conversation, detected_lang, templates.unclear(detected_lang))
 
     # Fast-Path 4a: Address-update intent without address details (checked BEFORE extract_address_fields)
     if _is_address_update_intent_only(text):
@@ -1432,15 +1145,7 @@ async def handle_customer_message(
             session,
             conversation,
             detected_lang,
-            _msg(
-                detected_lang,
-                {
-                    "en": "Please share your updated delivery address (house/flat number, landmark, and 6-digit pincode).",
-                    "hinglish": "Kripya apna naya address (house/flat number, landmark aur 6-digit pincode) batayein.",
-                    "hi": "कृपया अपना नया पता (मकान/फ्लैट नंबर, लैंडमार्क और 6-अंकीय पिनकोड) बताएं।",
-                    "ta": "தயவுசெய்து உங்கள் புதிய முகவரியை (வீடு/பிளாட் எண், அருகிலுள்ள அடையாளம் மற்றும் 6 இலக்க பின்கோடு) அனுப்பவும்.",
-                },
-            ),
+            templates.ask_address(detected_lang),
         )
 
     # Fast-Path 4b: Local Address & Pincode Handling (Zero Address PII to LLM)
@@ -1484,18 +1189,10 @@ async def handle_customer_message(
             session,
             conversation,
             detected_lang,
-            _reply_valid_dates_prompt(
+            templates.valid_dates_prompt(
                 detected_lang,
                 get_valid_reattempt_dates(ist_now),
-                _msg(
-                    detected_lang,
-                    {
-                        "en": "I noticed conflicting or multiple options.",
-                        "hinglish": "Aapke message mein ek se zyada ya alag options dikh rahe hain.",
-                        "hi": "आपके संदेश में एक से अधिक या परस्पर विरोधी विकल्प हैं।",
-                        "ta": "உங்கள் செய்தியில் ஒன்றுக்கு மேற்பட்ட அல்லது முரணான விருப்பங்கள் உள்ளன.",
-                    },
-                ),
+                templates.conflicting_options(detected_lang),
             ),
         )
 
@@ -1505,7 +1202,7 @@ async def handle_customer_message(
         conversation.state = "awaiting_confirmation"
         session.commit()
         return _save_agent_reply(
-            session, conversation, detected_lang, _reply_ask_confirmation(detected_lang, rto_action)
+            session, conversation, detected_lang, templates.ask_confirmation(detected_lang, rto_action)
         )
 
     if prepaid_hit:
@@ -1517,7 +1214,7 @@ async def handle_customer_message(
             session,
             conversation,
             detected_lang,
-            _reply_ask_confirmation(detected_lang, prepaid_action),
+            templates.ask_confirmation(detected_lang, prepaid_action),
         )
 
     if has_reattempt_cue:
@@ -1538,7 +1235,7 @@ async def handle_customer_message(
             # Validate date immediately before asking for slot
             try:
                 validate_reattempt(eff_date, "morning", now_ist=ist_now)
-            except ValueError as exc:
+            except ValueError:
                 _save_pending_action(conversation, None)
                 conversation.state = "awaiting_info"
                 session.commit()
@@ -1546,8 +1243,8 @@ async def handle_customer_message(
                     session,
                     conversation,
                     detected_lang,
-                    _reply_valid_dates_prompt(
-                        detected_lang, get_valid_reattempt_dates(ist_now), str(exc)
+                    templates.valid_dates_prompt(
+                        detected_lang, get_valid_reattempt_dates(ist_now)
                     ),
                 )
             _save_pending_action(
@@ -1560,15 +1257,7 @@ async def handle_customer_message(
                 session,
                 conversation,
                 detected_lang,
-                _msg(
-                    detected_lang,
-                    {
-                        "en": f"Got {eff_date}. Which delivery slot works best: morning, afternoon, or evening?",
-                        "hinglish": f"{eff_date} note kar liya hai. Kaunsa slot sahi rahega: subah, dopahar, ya shaam?",
-                        "hi": f"{eff_date} नोट कर लिया है। कृपया समय चुनें: सुबह, दोपहर या शाम?",
-                        "ta": f"{eff_date} குறிக்கப்பட்டது. எந்த நேரம் வசதியாக இருக்கும்: காலை, மதியம் அல்லது மாலை?",
-                    },
-                ),
+                templates.ask_slot(detected_lang, eff_date),
             )
 
         if eff_slot and not eff_date:
@@ -1582,25 +1271,17 @@ async def handle_customer_message(
                 session,
                 conversation,
                 detected_lang,
-                _reply_valid_dates_prompt(
+                templates.valid_dates_prompt(
                     detected_lang,
                     get_valid_reattempt_dates(ist_now),
-                    _msg(
-                        detected_lang,
-                        {
-                            "en": f"Got the {eff_slot} slot.",
-                            "hinglish": f"{eff_slot} slot note kar liya hai.",
-                            "hi": f"{eff_slot} स्लॉट नोट कर लिया है।",
-                            "ta": f"{eff_slot} நேரம் குறிக்கப்பட்டது.",
-                        },
-                    ),
+                    templates.slot_received(detected_lang, eff_slot),
                 ),
             )
 
         if eff_date and eff_slot:
             try:
                 validate_reattempt(eff_date, eff_slot, now_ist=ist_now)
-            except ValueError as exc:
+            except ValueError:
                 _save_pending_action(conversation, None)
                 conversation.state = "awaiting_info"
                 session.commit()
@@ -1608,8 +1289,8 @@ async def handle_customer_message(
                     session,
                     conversation,
                     detected_lang,
-                    _reply_valid_dates_prompt(
-                        detected_lang, get_valid_reattempt_dates(ist_now), str(exc)
+                    templates.valid_dates_prompt(
+                        detected_lang, get_valid_reattempt_dates(ist_now)
                     ),
                 )
 
@@ -1626,16 +1307,31 @@ async def handle_customer_message(
                 session,
                 conversation,
                 detected_lang,
-                _reply_ask_confirmation(detected_lang, ready_reattempt),
+                templates.ask_confirmation(detected_lang, ready_reattempt),
             )
 
     # LLM Free-Text Fallback (Correction 5: check is_safe_for_llm & filter safe history)
     conv_ctx = {
         "reason_code": shipment.reason_code,
         "state": conversation.state,
+        "pending_action": pending_action,
         "collecting_address": shipment.reason_code == "ADDRESS_ISSUE" or in_address_draft,
     }
-    if not is_safe_for_llm(customer_msg.redacted_text, conv_ctx):
+    history = (
+        session.query(Message)
+        .filter(Message.conversation_id == conversation.id)
+        .order_by(Message.id.desc())
+        .offset(1).limit(6).all()
+    )
+    payload = prepare_llm_payload(
+        text,
+        [{"sender": m.sender, "redacted_text": m.redacted_text} for m in reversed(history)],
+        known_phones=[shipment.customer_phone],
+        known_addresses=[shipment.address_line1, shipment.address_landmark],
+        reason_code=shipment.reason_code,
+        state=conv_ctx,
+    )
+    if not payload.allow_llm:
         conversation.state = "awaiting_info"
         session.commit()
         if (
@@ -1648,58 +1344,32 @@ async def handle_customer_message(
                 session,
                 conversation,
                 detected_lang,
-                _msg(
-                    detected_lang,
-                    {
-                        "en": f"I can help only with your {shipment.brand or 'Dellivery'} delivery ({shipment.awb}). Would you like to schedule a re-attempt (date & slot), update your address, switch to prepaid, or cancel (RTO)?",
-                        "hinglish": f"Main sirf aapke {shipment.brand or 'Dellivery'} order ({shipment.awb}) ki delivery mein madad kar sakta hoon. Kripya re-attempt date/slot, naya address, prepaid ya cancel option batayein.",
-                        "hi": f"मैं केवल आपके {shipment.brand or 'Dellivery'} ऑर्डर ({shipment.awb}) की डिलीवरी में सहायता कर सकता हूँ। कृपया री-अटेम्प्ट तिथि/समय, नया पता, प्रीपेड या रद्द विकल्प बताएं।",
-                        "ta": f"உங்கள் {shipment.brand or 'Dellivery'} ஆர்டர் ({shipment.awb}) டெலிவரிக்கு மட்டுமே உதவ முடியும். மறு முயற்சி தேதி/நேரம், புதிய முகவரி, ப்ரீபெய்ட் அல்லது ரத்து விருப்பத்தைத் தெரிவிக்கவும்.",
-                    },
-                ),
+                templates.redirect(detected_lang, shipment),
             )
         return _save_agent_reply(
             session,
             conversation,
             detected_lang,
-            _msg(
-                detected_lang,
-                {
-                    "en": "Please share your complete house/flat number, a nearby landmark, and your 6-digit pincode.",
-                    "hinglish": "Kripya apna poora house/flat number, paas ka landmark aur 6-digit pincode ek saath batayein.",
-                    "hi": "कृपया अपना पूरा मकान/फ्लैट नंबर, पास का लैंडमार्क और 6 अंकों का पिनकोड साझा करें।",
-                    "ta": "தயவுசெய்து உங்கள் வீடு/பிளாட் எண், அருகிலுள்ள அடையாளம் மற்றும் 6 இலக்க பின்கோடை தெரிவிக்கவும்.",
-                },
-            ),
+            (templates.ask_address(detected_lang)
+             if payload.block_reason in {"address", "address_collection"}
+             else templates.unclear(detected_lang)),
         )
 
     if llm_client is not None and getattr(
         llm_client, "is_configured", bool(getattr(llm_client, "_api_key", True))
     ):
-        all_msgs = (
-            session.query(Message)
-            .filter(Message.conversation_id == conversation.id)
-            .order_by(Message.id.asc())
-            .all()
-        )
-        safe_history = [
-            {"sender": m.sender, "redacted_text": m.redacted_text}
-            for m in all_msgs[:-1]
-            if is_safe_for_llm(m.redacted_text, conv_ctx)
-        ]
-        safe_input = is_safe_for_llm(customer_msg.redacted_text, conv_ctx)
+        tenant_fp = conversation.tenant_fingerprint or shipment.tenant_fingerprint
+        model_name = str(getattr(llm_client, "model", "") or "")
         llm_res = await llm_client.classify_and_extract(
-            redacted_text=customer_msg.redacted_text,
-            history=safe_history,
+            redacted_text=payload.sanitized_text,
+            history=payload.sanitized_history,
             reason_code=shipment.reason_code,
-            brand=shipment.brand,
-            cod_amount=shipment.cod_amount,
+            brand=None,
+            cod_amount=None,
             valid_dates=get_valid_reattempt_dates(ist_now),
             language=detected_lang,
             conversation_context=conv_ctx,
         )
-        tenant_fp = conversation.tenant_fingerprint or shipment.tenant_fingerprint
-        model_name = str(getattr(llm_client, "model", "") or "")
         if llm_res is not None:
             prompt_tokens = int(getattr(llm_res, "prompt_tokens", 0) or 0)
             completion_tokens = int(getattr(llm_res, "completion_tokens", 0) or 0)
@@ -1740,7 +1410,7 @@ async def handle_customer_message(
                     "cost_inr": cost_inr,
                 },
             )
-        elif safe_input:
+        else:
             record_llm_failure(
                 session,
                 conversation_id=conversation.id,
@@ -1774,16 +1444,7 @@ async def handle_customer_message(
                     session,
                     conversation,
                     reply_lang,
-                    llm_res.reply_text
-                    or _msg(
-                        reply_lang,
-                        {
-                            "en": "I cannot offer any discount, refund, or free delivery. Would you like to schedule a re-attempt or return (RTO) the order?",
-                            "hinglish": "Main discount, refund ya free delivery nahi de sakta. Kya aap re-attempt ya return (RTO) chahenge?",
-                            "hi": "मैं कोई छूट, रिफंड या मुफ्त डिलीवरी नहीं दे सकता। क्या आप पुनः डिलीवरी या वापसी (RTO) चाहेंगे?",
-                            "ta": "தள்ளுபடி அல்லது பணம் திருப்பித் தருதல் வழங்க முடியாது. மறு முயற்சி அல்லது Rto செய்யலாமா?",
-                        },
-                    ),
+                    templates.no_promise(reply_lang),
                 )
             if llm_res.intent == "close_politely":
                 close_conversation(
@@ -1804,16 +1465,7 @@ async def handle_customer_message(
                     session,
                     conversation,
                     reply_lang,
-                    llm_res.reply_text
-                    or _msg(
-                        reply_lang,
-                        {
-                            "en": "I apologize for the trouble and am closing this chat now. Please reach out to our support team if needed.",
-                            "hinglish": "Asamadhan ke liye maafi. Main chat band kar raha hoon — support team se sampark kar sakte hain.",
-                            "hi": "असुविधा के लिए क्षमा। मैं चैट बंद कर रहा हूँ — सहायता हेतु सपोर्ट टीम से संपर्क करें।",
-                            "ta": "சிரமத்திற்கு வருந்துகிறோம். உரையாடலை முடிக்கிறேன் — ஆதரவு குழுவைத் தொடர்பு கொள்ளவும்.",
-                        },
-                    ),
+                    templates.close_politely(reply_lang),
                 )
             if llm_res.intent == "prepaid":
                 prepaid_action = {"action": "prepaid"}
@@ -1824,7 +1476,7 @@ async def handle_customer_message(
                     session,
                     conversation,
                     reply_lang,
-                    _reply_ask_confirmation(reply_lang, prepaid_action),
+                    templates.ask_confirmation(reply_lang, prepaid_action),
                 )
             if llm_res.intent == "rto":
                 rto_action = {"action": "rto", "reason": "customer_refused"}
@@ -1835,7 +1487,7 @@ async def handle_customer_message(
                     session,
                     conversation,
                     reply_lang,
-                    _reply_ask_confirmation(reply_lang, rto_action),
+                    templates.ask_confirmation(reply_lang, rto_action),
                 )
             if llm_res.intent == "reattempt":
                 cand_date = llm_res.date_str
@@ -1857,23 +1509,15 @@ async def handle_customer_message(
                             session,
                             conversation,
                             reply_lang,
-                            _msg(
-                                reply_lang,
-                                {
-                                    "en": f"Got {cand_date}. Which delivery slot works best: morning, afternoon, or evening?",
-                                    "hinglish": f"{cand_date} note kar liya hai. Kaunsa slot sahi rahega: subah, dopahar, ya shaam?",
-                                    "hi": f"{cand_date} नोट कर लिया है। कृपया समय चुनें: सुबह, दोपहर या शाम?",
-                                    "ta": f"{cand_date} குறிக்கப்பட்டது. எந்த நேரம் வசதியாக இருக்கும்: காலை, மதியம் அல்லது மாலை?",
-                                },
-                            ),
+                            templates.ask_slot(reply_lang, cand_date),
                         )
-                    except ValueError as exc:
+                    except ValueError:
                         return _save_agent_reply(
                             session,
                             conversation,
                             reply_lang,
-                            _reply_valid_dates_prompt(
-                                reply_lang, get_valid_reattempt_dates(ist_now), str(exc)
+                            templates.valid_dates_prompt(
+                                reply_lang, get_valid_reattempt_dates(ist_now)
                             ),
                         )
                 if cand_date and cand_slot:
@@ -1892,21 +1536,26 @@ async def handle_customer_message(
                             session,
                             conversation,
                             reply_lang,
-                            _reply_ask_confirmation(reply_lang, ready),
+                            templates.ask_confirmation(reply_lang, ready),
                         )
-                    except ValueError as exc:
+                    except ValueError:
                         return _save_agent_reply(
                             session,
                             conversation,
                             reply_lang,
-                            _reply_valid_dates_prompt(
-                                reply_lang, get_valid_reattempt_dates(ist_now), str(exc)
+                            templates.valid_dates_prompt(
+                                reply_lang, get_valid_reattempt_dates(ist_now)
                             ),
                         )
-            if llm_res.intent in {"redirect", "unclear"} and llm_res.reply_text:
+            if llm_res.intent == "unclear":
                 conversation.state = "awaiting_info"
                 session.commit()
-                return _save_agent_reply(session, conversation, reply_lang, llm_res.reply_text)
+                return _save_agent_reply(session, conversation, reply_lang, templates.unclear(reply_lang))
+            if llm_res.intent == "address_update":
+                _save_pending_action(conversation, {"action": "address_draft"})
+                conversation.state = "awaiting_info"
+                session.commit()
+                return _save_agent_reply(session, conversation, reply_lang, templates.ask_address(reply_lang))
 
     # Deterministic polite redirect fallback (never crashes even if LLM is disabled/unavailable)
     conversation.state = "awaiting_info"
@@ -1915,15 +1564,7 @@ async def handle_customer_message(
         session,
         conversation,
         detected_lang,
-        _msg(
-            detected_lang,
-            {
-                "en": f"I can help only with your {shipment.brand or 'Dellivery'} delivery ({shipment.awb}). Would you like to schedule a re-attempt (date & slot), update your address, switch to prepaid, or cancel (RTO)?",
-                "hinglish": f"Main sirf aapke {shipment.brand or 'Dellivery'} order ({shipment.awb}) ki delivery mein madad kar sakta hoon. Kripya re-attempt date/slot, naya address, prepaid ya cancel option batayein.",
-                "hi": f"मैं केवल आपके {shipment.brand or 'Dellivery'} ऑर्डर ({shipment.awb}) की डिलीवरी में सहायता कर सकता हूँ। कृपया री-अटेम्प्ट तिथि/समय, नया पता, प्रीपेड या रद्द विकल्प बताएं।",
-                "ta": f"உங்கள் {shipment.brand or 'Dellivery'} ஆர்டர் ({shipment.awb}) டெலிவரிக்கு மட்டுமே உதவ முடியும். மறு முயற்சி தேதி/நேரம், புதிய முகவரி, ப்ரீபெய்ட் அல்லது ரத்து விருப்பத்தைத் தெரிவிக்கவும்.",
-            },
-        ),
+        templates.redirect(detected_lang, shipment),
     )
 
 
@@ -1955,15 +1596,7 @@ def trigger_no_reply_reminder(
 
     lang = normalize_language(conversation.language)
     if not conversation.reminder_sent:
-        reminder_text = _msg(
-            lang,
-            {
-                "en": f"Reminder: Please reply regarding your {shipment.brand or 'Dellivery'} order ({shipment.awb}) so we can arrange delivery or update your preferences.",
-                "hinglish": f"Reminder: Kripya apne {shipment.brand or 'Dellivery'} order ({shipment.awb}) ke liye reply karein taaki hum delivery arrange kar sakein.",
-                "hi": f"अनुस्मारक: कृपया अपने {shipment.brand or 'Dellivery'} ऑर्डर ({shipment.awb}) के लिए उत्तर दें ताकि हम डिलीवरी की व्यवस्था कर सकें।",
-                "ta": f"நினைவூட்டல்: உங்கள் {shipment.brand or 'Dellivery'} ஆர்டர் ({shipment.awb}) டெலிவரிக்காக தயவுசெய்து பதிலளிக்கவும்.",
-            },
-        )
+        reminder_text = templates.reminder(lang, shipment)
         conversation.reminder_sent = True
         session.commit()
         replies = _save_agent_reply(session, conversation, lang, reminder_text)

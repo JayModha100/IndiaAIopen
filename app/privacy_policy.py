@@ -1,0 +1,219 @@
+"""Single privacy boundary for model input, redacted message copies and audit events."""
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+import re
+from typing import Any
+import unicodedata
+
+import phonenumbers
+
+
+@dataclass(frozen=True)
+class LLMPayload:
+    allow_llm: bool
+    block_reason: str | None
+    sanitized_text: str
+    sanitized_history: list[dict[str, str]]
+
+
+# Match formatted or locally invalid numbers too. The matcher alone validates only
+# real numbering plans, while a redactor must also hide test and mistyped numbers.
+_PHONE = re.compile(r"(?<!\d)\+?(?:[\s()./-]*\d){7,}(?!\d)")
+_LOCATION = re.compile(
+    r"\b(?:street|gate|hospital|school|temple|bank|market|park|chawl|mohalla|pillar|"
+    r"metro|bakery|cottage|villa|residency|heights|palace|complex|plaza|square|"
+    r"junction|avenue|boulevard|station|mandir|masjid|church|bridge|chowk|"
+    r"basement|office|bungalow|enclave|corner|adjacent|across from|turn left|"
+    r"turn right|where i live|located|reside|land mark|my place|i(?:'m| am) at|"
+    r"landmark|location|building|tower|floor|block|society|colony|lane|road|"
+    r"sector|nagar|marg|gali|pass|paas|peeche|samne|opposite|behind|near|beside|"
+    r"next\s+to|deliver(?:y)?\s+(?:to|at)|drop\s+(?:it\s+)?(?:at|off|near)|"
+    r"send\s+(?:it\s+)?to|live\s+(?:at|in)|meet\s+me|find\s+me|postal|zip|pin)\b"
+    r"|के\s*पास|पीछे|सामने|गली|मंदिर|गेट|अस्पताल|बाजार|स्कूल|पास में|के बगल"
+    r"|அருகில்|எதிரில்|தெரு|நகர்|பின்னால்|கோவில்|வாசல்|பள்ளி|மருத்துவமனை",
+    re.I,
+)
+_CONTACT = re.compile(
+    r"@|://|www\.|[+]\s*\d|\b(?:call|contact|reach me|phone|mobile|whatsapp|"
+    r"email|e-mail|number|telephone|digits?|maps?|coordinate[s]?|gps|lat(?:itude)?|"
+    r"longitude|dial|mera no|num(?:ber)?|sampark)\b|फोन|नंबर|नम्बर|संपर्क|कॉल|"
+    r"தொலைபேசி|எண்|அழைக்க", re.I,
+)
+_DIGITS = frozenset("""
+    zero oh o one two three four five six seven eight nine
+    shunya sunya ek do teen tin chaar char paanch panch chhe che chhah chah
+    saat sat aath ath nau nou
+    शून्य जीरो ज़ीरो एक दो तीन चार पांच पाँच छह छः सात आठ नौ
+    பூஜ்யம் ஒன்று இரண்டு மூன்று நான்கு ஐந்து ஆறு ஏழு எட்டு ஒன்பது
+""".split())
+_REPEAT = {"double": 2, "triple": 3, "डबल": 2, "ट्रिपल": 3}
+
+# Keep combining marks attached to their letters in Hindi and Tamil.
+_SPOKEN_TOKEN = re.compile(r"[a-z]+|[\u0900-\u0963\u0b80-\u0be5]+|\d+", re.I)
+_PLACEHOLDER = re.compile(r"\[(?:PHONE|ADDRESS|CONTACT|REDACTED)\]", re.I)
+
+
+def _spoken_phone(text: str) -> bool:
+    count, multiplier, spoken = 0, 1, False
+    for match in _SPOKEN_TOKEN.finditer(text.casefold()):
+        token = match.group()
+        if token in _REPEAT:
+            multiplier = _REPEAT[token]
+            continue
+        if token in _DIGITS or token.isdecimal():
+            count += multiplier * (len(token) if token.isdecimal() else 1)
+            spoken |= token in _DIGITS
+            if spoken and count >= 6:
+                return True
+        else:
+            count, spoken = 0, False
+        multiplier = 1
+    return False
+
+
+def is_phone_input(text: str) -> bool:
+    """Prevent phone fragments from becoming a local pincode lookup."""
+    text = _normalize(text)
+    return _spoken_phone(text) or any(
+        sum(c.isdecimal() for c in match.group()) >= 10 for match in _PHONE.finditer(text)
+    )
+
+
+def _normalize(text: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKC", text)
+                   if unicodedata.category(c) != "Cf")
+
+
+def _contains_known(text: str, values: Iterable[str]) -> bool:
+    folded = text.casefold()
+    return any(_normalize(v).strip().casefold() in folded
+               for v in values if isinstance(v, str) and v.strip())
+
+
+def _inspect(text: str, phones: tuple[str, ...], addresses: tuple[str, ...]) -> tuple[str, str | None]:
+    # The parser is local only. Never pass the parser's extracted fields to Gemini.
+    from app.pii import _passes_parser_checks
+
+    if not isinstance(text, str) or not text.strip():
+        return "", "empty"
+    if len(text) > 2048:
+        return "[REDACTED]", "oversized"
+    text = _normalize(text)
+    digits = re.sub(r"\D", "", text)
+    phone = (
+        "[PHONE]" in text or _contains_known(text, phones)
+        or any(re.sub(r"\D", "", p)[-10:] in digits for p in phones
+               if isinstance(p, str) and len(re.sub(r"\D", "", p)) >= 7)
+        or (len(digits) >= 6 and next(iter(phonenumbers.PhoneNumberMatcher(text, "IN")), None) is not None)
+        or bool(_PHONE.search(text))
+        or _spoken_phone(text)
+    )
+    address = (
+        "[ADDRESS]" in text or _contains_known(text, addresses)
+        or bool(_LOCATION.search(text)) or not _passes_parser_checks(_PHONE.sub(" ", text).strip() or "ok")
+    )
+    # Redact the complete utterance instead of retaining unknown fragments of a
+    # compound street address or spoken phone. Preserve both markers when needed.
+    if phone or address:
+        return " ".join(m for m, found in (("[PHONE]", phone), ("[ADDRESS]", address)) if found), (
+            "address" if address else "phone"
+        )
+    if _CONTACT.search(text) or _PLACEHOLDER.search(text) or len(digits) >= 5:
+        return "[CONTACT]", "uncertain"
+    return text, None
+
+
+def redact_pii(text: str, known_phones: Iterable[str] = (), known_addresses: Iterable[str] = ()) -> str:
+    return _inspect(text, tuple(known_phones), tuple(known_addresses))[0]
+
+
+def _address_context(value: Any) -> bool:
+    if isinstance(value, str):
+        return any(word in value.casefold() for word in ("address", "pincode", "landmark"))
+    if isinstance(value, Mapping):
+        return bool(value.get("collecting_address")) or any(
+            _address_context(value.get(k)) for k in (
+                "reason_code", "state", "action", "intent", "pending_action",
+                "pending_action_json", "collecting", "expected_field",
+            )
+        )
+    return False
+
+
+def prepare_llm_payload(
+    text: str, history: Iterable[Mapping[str, str]] = (),
+    known_phones: Iterable[str] = (), known_addresses: Iterable[str] = (),
+    reason_code: str = "", state: Any = None,
+) -> LLMPayload:
+    phones, addresses = tuple(known_phones), tuple(known_addresses)
+    if _address_context(reason_code) or _address_context(state):
+        return LLMPayload(False, "address_collection", "[ADDRESS]", [])
+    current, reason = _inspect(text, phones, addresses)
+    if reason:
+        return LLMPayload(False, reason, current, [])
+    safe = []
+    for entry in history:
+        if not isinstance(entry, Mapping) or entry.get("sender") not in ("agent", "customer", "human_ops"):
+            continue
+        cleaned, risk = _inspect(entry.get("redacted_text", entry.get("text", "")), phones, addresses)
+        if risk is None:
+            safe.append({"sender": entry["sender"], "redacted_text": cleaned})
+    return LLMPayload(True, None, current, safe[-6:])
+
+
+# Only application-defined audit fields can enter the timeline. No caller-supplied
+# prose, nested objects, exception strings, or arbitrary keys are persisted.
+_SUMMARIES = {
+    "ndr_ingested": "NDR ingested",
+    "conversation_started": "Conversation started",
+    "customer_replied": "Customer message received",
+    "address_parsed": "Address details captured locally",
+    "pincode_rejected": "Pincode rejected",
+    "pincode_checked": "Pincode serviceability verified",
+    "opt_out_triggered": "Customer opted out",
+    "no_promise_triggered": "Unauthorized offer declined",
+    "closed_politely": "Conversation closed politely",
+    "tms_writeback_failed": "TMS operation failed",
+    "tms_writeback_succeeded": "TMS write-back succeeded",
+    "human_takeover_enabled": "Human takeover enabled",
+    "human_takeover_released": "Human takeover released",
+    "human_ops_replied": "Manual reply sent by Ops",
+    "llm_used": "Gemini classification received",
+    "llm_failed": "Gemini unavailable, local fallback used",
+    "reminder_sent": "No-reply reminder sent",
+    "escalated_ops": "Escalated to Ops",
+}
+REASON_CODES = frozenset({"ADDRESS_ISSUE", "CUSTOMER_NOT_REACHABLE", "CUSTOMER_REFUSED",
+                          "COD_NOT_READY", "FUTURE_DELIVERY_REQUESTED"})
+_ACTIONS = {"reattempt", "address_update", "prepaid", "rto", "opt_out", "no_promise",
+            "close_politely", "check_pincode", "no_reply", "redirect", "unclear",
+            "confirm_yes", "confirm_no"}
+_ENUMS = {
+    "language": {"en", "hi", "ta", "hinglish"},
+    "channel": {"web_chat", "eval"},
+    "reason_code": REASON_CODES,
+    "action": _ACTIONS,
+    "intent": _ACTIONS,
+    "reason": {"invalid_format", "no_reply"},
+    "payment_mode": {"COD", "prepaid", "PREPAID"},
+    "shipment_status": {"rescued", "rto_confirmed", "opted_out", "escalated_ops"},
+}
+
+
+def sanitize_timeline(event_type: str, metadata: Mapping[str, Any] | None) -> tuple[str, dict | None]:
+    summary = _SUMMARIES.get(event_type, "Shipment event recorded")
+    if metadata is None:
+        return summary, None
+    safe = {}
+    for key, val in metadata.items():
+        if key in _ENUMS and isinstance(val, str) and val in _ENUMS[key]:
+            safe[key] = val
+        elif key in {"enabled", "llm_used", "llm_failed", "serviceable"} and type(val) is bool:
+            safe[key] = val
+        elif key in {"attempt_no", "prompt_tokens", "completion_tokens", "total_tokens",
+                     "reminder_message_id"} and type(val) is int and val >= 0:
+            safe[key] = val
+        elif key == "cost_inr" and type(val) in (float, int) and 0 <= val < float("inf"):
+            safe[key] = val
+    return summary, safe

@@ -7,3 +7,4 @@ pytest==9.2.0
 tzdata==2026.6
 sqlalchemy==2.1.10
 psycopg[binary]==3.3.10
+phonenumberslite==9.0.21

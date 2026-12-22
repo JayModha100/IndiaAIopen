@@ -73,7 +73,7 @@ def test_llm_client_uses_configured_model_header_key_and_retries_429() -> None:
         )
         assert res is not None
         assert res.intent == "redirect"
-        assert res.reply_text == "I can help with your delivery."
+        assert not hasattr(res, "reply_text")
 
     asyncio.run(run())
     assert len(calls) == 2

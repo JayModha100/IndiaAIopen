@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import re
 from typing import Any
 
+from app.privacy_policy import prepare_llm_payload, redact_pii
+
 # Indian phone patterns: optional +91/91/0 prefix, 10 digits starting 6-9 with optional spaces/dashes
 _PHONE_RE = re.compile(
     r"(?<!\d)(?:\+?91[\s\-]?|0)?[6-9]\d{4}[\s\-]?\d{5}(?!\d)"
@@ -317,27 +319,8 @@ def merge_address_fields(
     )
 
 
-def is_safe_for_llm(
-    text: str, conversation_context: dict[str, Any] | str | None = None
-) -> bool:
-    """Fail closed: return False if collecting an address or text looks address/PII-like."""
-    if not isinstance(text, str) or not text.strip():
-        return False
-
-    if isinstance(conversation_context, str):
-        ctx_lower = conversation_context.lower()
-        if any(tok in ctx_lower for tok in ("address", "pincode", "landmark")):
-            return False
-    elif isinstance(conversation_context, dict):
-        if conversation_context.get("collecting_address"):
-            return False
-        for key in ("reason_code", "collecting", "state", "intent", "expected_field", "pending_action"):
-            val = conversation_context.get(key)
-            if isinstance(val, str) and any(
-                tok in val.lower() for tok in ("address", "pincode", "landmark")
-            ):
-                return False
-
+def _passes_parser_checks(text: str) -> bool:
+    """Additional local structural checks used by the privacy policy."""
     if _PHONE_RE.search(text):
         return False
     if _LLM_UNSAFE_NUMBER_RE.search(text):
@@ -352,89 +335,10 @@ def is_safe_for_llm(
     return True
 
 
-def _normalize_digits(value: str) -> str:
-    return re.sub(r"\D", "", value)
-
-
-def _redact_segment_addresses(segment: str) -> str:
-    """Redact parsed street line1 and landmark within a single non-placeholder segment."""
-    if not segment or segment in {"[PHONE]", "[ADDRESS]", "[LANDMARK]"}:
-        return segment
-
-    # Narrow to the start of an address lead-in or address structural cue if preceded by prose
-    clause_match = re.search(
-        r"(?:\b(?:deliver\s+to|address\s+is|full\s+address\s*:|it\s+is)\s+|"
-        r"\b(?:flat|house|h\.?\s*no\.?|plot|b-\d+|sector|lane|plot)\b)",
-        segment,
-        re.IGNORECASE,
-    )
-    if clause_match and clause_match.start() > 0:
-        # Check if clause_match matched a lead-in vs structural cue
-        matched_lower = clause_match.group(0).lower().strip()
-        if matched_lower in {"deliver to", "address is", "full address :", "full address:", "it is"}:
-            prefix = segment[: clause_match.end()]
-            target = segment[clause_match.end() :]
-        else:
-            prefix = segment[: clause_match.start()]
-            target = segment[clause_match.start() :]
-    else:
-        prefix = ""
-        target = segment
-
-    parsed = extract_address_fields(target)
-    updated = target
-    if parsed.line1 and parsed.line1 not in {"[ADDRESS]", "[PHONE]", "[LANDMARK]"}:
-        tokens = [re.escape(t) for t in re.split(r"[\s,]+", parsed.line1) if t]
-        if tokens:
-            flex_pat = r"[\s,]+".join(tokens)
-            updated = re.sub(flex_pat, "[ADDRESS]", updated, flags=re.IGNORECASE)
-    if parsed.landmark and parsed.landmark not in {"[ADDRESS]", "[PHONE]", "[LANDMARK]"}:
-        tokens = [re.escape(t) for t in re.split(r"[\s,]+", parsed.landmark) if t]
-        if tokens:
-            flex_pat = r"[\s,]+".join(tokens)
-            updated = re.sub(flex_pat, "[LANDMARK]", updated, flags=re.IGNORECASE)
-    return prefix + updated
-
-
-def redact_pii(
-    text: str,
-    known_phones: Iterable[str] = (),
-    known_addresses: Iterable[str] = (),
-) -> str:
-    """Replace phone numbers and known or parsed street addresses with safe placeholders."""
-    if not isinstance(text, str) or not text:
-        return "" if text is None else str(text)
-
-    redacted = text
-
-    # 1) Replace exact/normalized known phones first
-    for phone in known_phones:
-        if not phone:
-            continue
-        raw_phone = str(phone).strip()
-        if raw_phone:
-            redacted = re.sub(re.escape(raw_phone), "[PHONE]", redacted, flags=re.IGNORECASE)
-        digits = _normalize_digits(raw_phone)
-        if len(digits) >= 10:
-            last10 = digits[-10:]
-            spaced_pat = rf"(?<!\d)(?:\+?91[\s\-]?|0)?{re.escape(last10[:5])}[\s\-]?{re.escape(last10[5:])}(?!\d)"
-            redacted = re.sub(spaced_pat, "[PHONE]", redacted)
-
-    # 2) Replace general Indian mobile/phone numbers
-    redacted = _PHONE_RE.sub("[PHONE]", redacted)
-
-    # 3) Replace known addresses (longest first)
-    clean_known_addrs = sorted(
-        {str(a).strip() for a in known_addresses if a and len(str(a).strip()) >= 4},
-        key=len,
-        reverse=True,
-    )
-    for addr in clean_known_addrs:
-        redacted = re.sub(re.escape(addr), "[ADDRESS]", redacted, flags=re.IGNORECASE)
-
-    # 4) Replace locally parsed line1 & landmark per segment without swallowing placeholders
-    parts = re.split(r"(\[PHONE\]|\[ADDRESS\]|\[LANDMARK\]|[.!?।]+\s+)", redacted)
-    return "".join(_redact_segment_addresses(part) for part in parts)
+def is_safe_for_llm(
+    text: str, conversation_context: dict[str, Any] | str | None = None
+) -> bool:
+    return prepare_llm_payload(text, state=conversation_context).allow_llm
 
 
 def _is_sensitive_key(key: str) -> bool:

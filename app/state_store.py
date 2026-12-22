@@ -19,7 +19,7 @@ from app.models import (
     Shipment,
     TimelineEvent,
 )
-from app.pii import redact_pii, sanitize_metadata
+from app.privacy_policy import redact_pii, sanitize_timeline
 
 OPS_DATA_SCOPE = "web_chat_only"
 
@@ -163,13 +163,9 @@ def append_timeline_event(
     metadata: dict[str, Any] | None = None,
 ) -> TimelineEvent:
     """Persist a PII-sanitized timeline event for a shipment."""
-    shipment = session.get(Shipment, awb)
-    phones, addresses = _known_pii_for_shipment(shipment)
-
-    safe_summary = redact_pii(summary, known_phones=phones, known_addresses=addresses)
-    safe_metadata = sanitize_metadata(
-        metadata, known_phones=phones, known_addresses=addresses
-    )
+    # The legacy summary parameter is deliberately ignored. Only event codes
+    # select display text, even when an upstream caller supplies customer prose.
+    safe_summary, safe_metadata = sanitize_timeline(event_type, metadata)
     metadata_json = (
         json.dumps(safe_metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
         if safe_metadata is not None

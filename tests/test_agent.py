@@ -746,13 +746,13 @@ def test_llm_used_timeline_marker_only_recorded_when_llm_responds(tmp_path) -> N
                     LLMClassification(
                         intent="redirect",
                         language="hi",
-                        reply_text="कृपया अपनी डिलीवरी तिथि बताएं।",
+                        confidence=0.9,
                     )
                 )
                 r1 = await handle_customer_message(
                     s, tms, fake_ok, c1.id, "भाई मेरा पार्सल कब तक मिल सकता है?", now_ist=MONDAY_NOW
                 )
-                assert r1 == ["कृपया अपनी डिलीवरी तिथि बताएं।"]
+                assert len(r1) == 1 and "डिलीवरी" in r1[0] and "LLM_MARK_1" in r1[0]
                 tl1 = get_shipment_timeline(s, "LLM_MARK_1")
                 assert any(
                     e.event_type == "llm_used"
