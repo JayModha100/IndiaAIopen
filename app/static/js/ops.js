@@ -476,55 +476,179 @@
 
   async function loadAnalytics() {
     const data = await apiFetch("/api/ops/analytics");
+    const scopeEl = el("analytics-data-scope");
+    if (scopeEl) {
+      scopeEl.textContent =
+        (data.data_scope || "web_chat_only") +
+        " — Ops metrics & analytics exclude /api/eval/* conversations everywhere";
+    }
+
+    const ue = data.unit_economics || {};
+    const costPerRescued = Number(ue.cost_per_rescued_inr || 0);
+    const totalCost = Number(ue.llm_list_price_cost_inr ?? ue.total_cost_inr ?? 0);
+    const targetCost = Number(ue.target_cost_per_rescued_inr || 10);
+
+    el("ue-cost-per-rescued").textContent = "₹" + costPerRescued.toFixed(4);
+    const badge = el("ue-target-badge");
+    if (costPerRescued <= targetCost) {
+      badge.textContent = "≤ ₹" + targetCost + " Target";
+      badge.className =
+        "text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800";
+    } else {
+      badge.textContent = "> ₹" + targetCost + " Over";
+      badge.className =
+        "text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800";
+    }
+    el("ue-cost-per-rescued-sub").textContent =
+      "Free tier billed: ₹" +
+      Number(ue.free_tier_cost_per_rescued_inr || 0).toFixed(2) +
+      " • " +
+      (ue.cost_per_rescued_note ||
+        "LLM only; excludes hosting and messaging (₹10 target is all-in)");
+
+    el("ue-total-cost").textContent = "₹" + totalCost.toFixed(4);
+    el("ue-total-cost-sub").textContent =
+      "Free tier billed: ₹" +
+      Number(ue.free_tier_billed_inr || 0).toFixed(2) +
+      " • " +
+      String(ue.total_llm_calls || 0) +
+      " LLM calls";
+
+    el("ue-tokens").textContent = String(ue.total_tokens || 0);
+    el("ue-tokens-sub").textContent =
+      String(ue.total_prompt_tokens || 0) +
+      " in / " +
+      String(ue.total_completion_tokens || 0) +
+      " out (candidates+thoughts) • " +
+      String(ue.llm_failures || 0) +
+      " llm_failures";
+
+    el("ue-deterministic-pct").textContent =
+      Number(ue.deterministic_resolution_pct || 0).toFixed(1) + "%";
+    el("ue-deterministic-sub").textContent =
+      "0 LlmUsageEvent resolved / resolved (" +
+      String(ue.deterministic_resolved_conversations || 0) +
+      " / " +
+      String(ue.resolved_conversations || 0) +
+      ")";
+
+    const rtoAvoided = Number(ue.potential_rto_cost_avoided_inr || 0);
+    el("ue-rto-avoided").textContent = "₹" + rtoAvoided.toFixed(2);
+    el("ue-rto-avoided-sub").textContent =
+      ue.potential_rto_cost_avoided_note ||
+      "unverified: counts write-backs, not confirmed deliveries (₹175 midpoint)";
+
+    const funnel = data.funnel || data.metrics || {};
+    const funnelStrip = el("analytics-funnel-strip");
+    clearChildren(funnelStrip);
+    const totalShipments = Number(funnel.total_shipments || 0);
+    const contacted = Number(funnel.contacted || 0);
+    const funnelSteps = [
+      { label: "Shipments", value: totalShipments, sub: "non-eval tenant" },
+      {
+        label: "Contacted",
+        value: contacted,
+        sub: String(contacted) + " / " + String(totalShipments) + " shipments",
+      },
+      {
+        label: "Replied",
+        value: Number(funnel.replied || 0),
+        sub: String(funnel.replied || 0) + " / " + String(contacted) + " contacted",
+      },
+      {
+        label: "Resolved",
+        value: Number(funnel.resolved || 0),
+        sub: "rescued + rto + opt-out",
+      },
+      {
+        label: "Rescued",
+        value: Number(funnel.rescued || 0),
+        sub: Number(funnel.rescued_pct || 0).toFixed(1) + "% of contacted",
+      },
+      { label: "RTO Confirmed", value: Number(funnel.rto_confirmed || 0), sub: "writes" },
+      { label: "Opted Out", value: Number(funnel.opted_out || 0), sub: "STOP" },
+      { label: "Escalated Ops", value: Number(funnel.escalated_ops || 0), sub: "handoff" },
+    ];
+    funnelSteps.forEach((step) => {
+      const card = document.createElement("div");
+      card.className = "rounded-md border border-slate-200 bg-slate-50 p-2.5";
+      const lbl = document.createElement("div");
+      lbl.className = "text-[11px] uppercase tracking-wide text-slate-500 font-medium";
+      lbl.textContent = step.label;
+      const val = document.createElement("div");
+      val.className = "text-lg font-bold text-slate-900 mt-0.5";
+      val.textContent = String(step.value);
+      const sub = document.createElement("div");
+      sub.className = "text-[10px] text-slate-500 mt-0.5";
+      sub.textContent = step.sub;
+      card.appendChild(lbl);
+      card.appendChild(val);
+      card.appendChild(sub);
+      funnelStrip.appendChild(card);
+    });
+    const funnelNote = el("funnel-summary-note");
+    if (funnelNote) {
+      funnelNote.textContent =
+        "Median resolve: " + formatDuration(funnel.median_time_to_resolve_seconds);
+    }
+
     const reasonBody = el("analytics-reason-body");
     clearChildren(reasonBody);
-    const byReason = data.by_reason_code || {};
-    const reasonKeys = Object.keys(byReason).sort();
-    if (reasonKeys.length === 0) {
+    const byReason = Array.isArray(data.by_reason) ? data.by_reason : [];
+    if (byReason.length === 0) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 5;
-      td.className = "px-4 py-4 text-center text-slate-400";
+      td.colSpan = 7;
+      td.className = "px-3 py-4 text-center text-slate-400";
       td.textContent = "No shipment records ingested yet.";
       tr.appendChild(td);
       reasonBody.appendChild(tr);
     } else {
-      reasonKeys.forEach((reason) => {
-        const row = byReason[reason];
+      byReason.forEach((row) => {
         const tr = document.createElement("tr");
-        [reason, row.total, row.rescued, row.rto_confirmed, row.opted_out].forEach(
-          (val, idx) => {
-            const td = document.createElement("td");
-            td.className =
-              "px-4 py-2 " + (idx === 0 ? "font-medium text-slate-800" : "text-slate-700");
-            td.textContent = String(val ?? 0);
-            tr.appendChild(td);
-          }
-        );
+        [
+          row.reason_code,
+          row.total,
+          row.contacted,
+          row.rescued,
+          Number(row.rescued_pct || 0).toFixed(1) + "%",
+          row.rto_confirmed,
+          row.escalated_ops,
+        ].forEach((val, idx) => {
+          const td = document.createElement("td");
+          td.className =
+            "px-3 py-2 " + (idx === 0 ? "font-medium text-slate-800" : "text-slate-700");
+          td.textContent = String(val ?? 0);
+          tr.appendChild(td);
+        });
         reasonBody.appendChild(tr);
       });
     }
 
     const langBody = el("analytics-lang-body");
     clearChildren(langBody);
-    const byLang = data.by_language || {};
-    const langKeys = Object.keys(byLang).sort();
-    if (langKeys.length === 0) {
+    const byLang = Array.isArray(data.by_language) ? data.by_language : [];
+    if (byLang.length === 0) {
       const tr = document.createElement("tr");
       const td = document.createElement("td");
-      td.colSpan = 4;
-      td.className = "px-4 py-4 text-center text-slate-400";
+      td.colSpan = 5;
+      td.className = "px-3 py-4 text-center text-slate-400";
       td.textContent = "No conversations recorded yet.";
       tr.appendChild(td);
       langBody.appendChild(tr);
     } else {
-      langKeys.forEach((lang) => {
-        const row = byLang[lang];
+      byLang.forEach((row) => {
         const tr = document.createElement("tr");
-        [lang, row.conversations, row.rescued, row.human_takeover].forEach((val, idx) => {
+        [
+          row.language,
+          row.total,
+          row.rescued,
+          Number(row.rescued_pct || 0).toFixed(1) + "%",
+          row.human_takeover,
+        ].forEach((val, idx) => {
           const td = document.createElement("td");
           td.className =
-            "px-4 py-2 " + (idx === 0 ? "font-medium text-slate-800" : "text-slate-700");
+            "px-3 py-2 " + (idx === 0 ? "font-medium text-slate-800" : "text-slate-700");
           td.textContent = String(val ?? 0);
           tr.appendChild(td);
         });

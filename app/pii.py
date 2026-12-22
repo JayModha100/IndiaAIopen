@@ -31,21 +31,21 @@ _HOUSE_NUM_PREFIX_RE = re.compile(
 # Lead-in sentences / phrases to strip before extracting line1
 _LEADIN_PATTERNS = [
     re.compile(
-        r"^(?:sorry|actually|please\s+update|please\s+note|hi|hello)[\s,!।.]*",
+        r"^(?:sorry|actually|please\s+(?:update|change|correct)\s+(?:my\s+)?address(?:\s+to)?|please\s+update|please\s+note|hi|hello)[\s,!।.:-]*",
         re.IGNORECASE,
     ),
     re.compile(
         r"^(?:the\s+address\s+is\s+wrong|address\s+is\s+wrong|wrong\s+address|"
         r"house\s+no\.?\s+is\s+missing|house\s+number\s+is\s+missing|"
-        r"flat\s+no\.?\s+is\s+missing|address\s+galat\s+hai|galat\s+address\s+hai|"
-        r"ghar\s+ka\s+number\s+missing\s+tha|house\s+number\s+missing\s+tha|"
+        r"flat\s+no\.?\s+is\s+missing|address\s+galat\s+(?:hai|tha)|galat\s+address\s+(?:hai|tha)|"
+        r"naya\s+address\s+hai|ghar\s+ka\s+number\s+missing\s+tha|house\s+number\s+missing\s+tha|"
         r"पता\s+गलत\s+है|गलत\s+पता\s+है|முகவரி\s+தவறு)[\s.!।,:;-]*",
         re.IGNORECASE,
     ),
     re.compile(
-        r"^(?:full\s+address|new\s+address|correct\s+address|my\s+address|"
+        r"^(?:full\s+address|new\s+address|updated\s+address|correct\s+address|my\s+address|"
         r"naya\s+address|mera\s+address|सही\s+पता|मेरा\s+पता|नया\s+पता|"
-        r"சரியான\s+முகவரி|என்\s+முகவரி|address)[\s:;\-]+",
+        r"சரியான\s+முகவரி|புதிய\s+முகவரி|என்\s+முகவரி|address)[\s:;\-]+",
         re.IGNORECASE,
     ),
     re.compile(

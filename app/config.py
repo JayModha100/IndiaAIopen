@@ -1,6 +1,7 @@
 """Configuration management for Dellivery NDR Rescue."""
 
 from dataclasses import dataclass
+import math
 import os
 
 from dotenv import load_dotenv
@@ -22,6 +23,19 @@ def _parse_int(value: str | None, default: int, *, minimum: int = 1) -> int:
     except ValueError:
         return default
     return max(minimum, parsed)
+
+
+def _parse_optional_non_negative_float(name: str, value: str | None) -> float | None:
+    """Parse an optional non-negative finite float; return None when unset."""
+    if value is None or not value.strip():
+        return None
+    try:
+        parsed = float(value.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a non-negative number.") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative number.")
+    return parsed
 
 
 @dataclass(frozen=True)
@@ -47,12 +61,38 @@ class Settings:
     risk_high_cod_amount: int = 1000
     risk_medium_min_attempt: int = 2
     ops_poll_default_max_pages: int = 2
+    llm_input_cost_per_1m_usd: float | None = None
+    llm_output_cost_per_1m_usd: float | None = None
+    usd_to_inr: float | None = None
+
+
+def require_llm_pricing(cfg: Settings | None = None) -> tuple[float, float, float]:
+    """Return configured (input_usd_per_1m, output_usd_per_1m, usd_to_inr) or fail loudly."""
+    target = cfg or settings
+    missing: list[str] = []
+    if target.llm_input_cost_per_1m_usd is None:
+        missing.append("LLM_INPUT_COST_PER_1M_USD")
+    if target.llm_output_cost_per_1m_usd is None:
+        missing.append("LLM_OUTPUT_COST_PER_1M_USD")
+    if target.usd_to_inr is None:
+        missing.append("USD_TO_INR")
+    if missing:
+        raise ValueError(
+            "Missing required LLM pricing environment variable(s): "
+            + ", ".join(missing)
+            + ". Pricing has no model-tied defaults; set explicit values for the active LLM_MODEL."
+        )
+    return (
+        target.llm_input_cost_per_1m_usd,
+        target.llm_output_cost_per_1m_usd,
+        target.usd_to_inr,
+    )
 
 
 def load_settings() -> Settings:
     """Load configuration from .env (if present) and process environment."""
     load_dotenv()
-    return Settings(
+    loaded = Settings(
         tms_base_url=os.getenv(
             "TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net"
         ).rstrip("/"),
@@ -90,7 +130,19 @@ def load_settings() -> Settings:
         ops_poll_default_max_pages=_parse_int(
             os.getenv("OPS_POLL_DEFAULT_MAX_PAGES"), 2, minimum=1
         ),
+        llm_input_cost_per_1m_usd=_parse_optional_non_negative_float(
+            "LLM_INPUT_COST_PER_1M_USD", os.getenv("LLM_INPUT_COST_PER_1M_USD")
+        ),
+        llm_output_cost_per_1m_usd=_parse_optional_non_negative_float(
+            "LLM_OUTPUT_COST_PER_1M_USD", os.getenv("LLM_OUTPUT_COST_PER_1M_USD")
+        ),
+        usd_to_inr=_parse_optional_non_negative_float(
+            "USD_TO_INR", os.getenv("USD_TO_INR")
+        ),
     )
+    if loaded.llm_api_key.strip():
+        require_llm_pricing(loaded)
+    return loaded
 
 
 settings = load_settings()

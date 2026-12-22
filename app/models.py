@@ -6,6 +6,7 @@ import uuid
 from sqlalchemy import (
     Boolean,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -158,5 +159,50 @@ class PhoneOptOut(Base):
     normalized_phone: Mapped[str] = mapped_column(String(32), nullable=False)
     source_awb: Mapped[str | None] = mapped_column(String(64), nullable=True)
     opted_out_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class LlmUsageEvent(Base):
+    """Persisted token and INR list-price telemetry per successful Gemini call (zero PII)."""
+
+    __tablename__ = "llm_usage_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_key_hash: Mapped[str] = mapped_column(
+        String(64), index=True, nullable=False, default=""
+    )
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id"), index=True, nullable=False
+    )
+    awb: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    cost_inr: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+
+class LlmFailureEvent(Base):
+    """Persisted counter rows for failed/timed-out LLM attempts (no tokens, zero PII)."""
+
+    __tablename__ = "llm_failure_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_key_hash: Mapped[str] = mapped_column(
+        String(64), index=True, nullable=False, default=""
+    )
+    conversation_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("conversations.id"), index=True, nullable=False
+    )
+    awb: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False, default="")
+    error_type: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="llm_unavailable"
+    )
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow
     )

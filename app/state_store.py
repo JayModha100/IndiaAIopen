@@ -5,12 +5,23 @@ import json
 from statistics import median
 from typing import Any
 
+from sqlalchemy import case, exists, func, or_, select
 from sqlalchemy.orm import Session
 
 import app.config as config_module
 from app.ledger import WritebackEntry, compute_api_key_fingerprint
-from app.models import Conversation, Message, PhoneOptOut, Shipment, TimelineEvent
+from app.models import (
+    Conversation,
+    LlmFailureEvent,
+    LlmUsageEvent,
+    Message,
+    PhoneOptOut,
+    Shipment,
+    TimelineEvent,
+)
 from app.pii import redact_pii, sanitize_metadata
+
+OPS_DATA_SCOPE = "web_chat_only"
 
 RESOLVED_SHIPMENT_STATUSES: frozenset[str] = frozenset(
     {"rescued", "rto_confirmed", "opted_out"}
@@ -536,64 +547,167 @@ def serialize_conversation(conversation: Conversation) -> dict[str, Any]:
     }
 
 
-def get_ops_metrics(session: Session) -> dict[str, Any]:
-    """Compute M5 Ops Console metrics.
+def record_llm_usage(
+    session: Session,
+    *,
+    conversation_id: str,
+    awb: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    total_tokens: int,
+    cost_inr: float,
+    tenant_fingerprint: str = "",
+) -> LlmUsageEvent:
+    """Persist token usage and INR list-price cost for a successful LLM call (zero PII)."""
+    row = LlmUsageEvent(
+        tenant_key_hash=tenant_fingerprint or "",
+        conversation_id=conversation_id,
+        awb=awb,
+        model=model or "",
+        prompt_tokens=max(0, int(prompt_tokens)),
+        completion_tokens=max(0, int(completion_tokens)),
+        total_tokens=max(0, int(total_tokens)),
+        cost_inr=float(cost_inr),
+    )
+    session.add(row)
+    session.commit()
+    session.refresh(row)
+    return row
 
-    - contacted: shipments with at least one agent message
+
+def record_llm_failure(
+    session: Session,
+    *,
+    conversation_id: str,
+    awb: str,
+    model: str = "",
+    error_type: str = "llm_unavailable",
+    tenant_fingerprint: str = "",
+) -> LlmFailureEvent:
+    """Persist a failed LLM attempt counter row without tokens or PII."""
+    row = LlmFailureEvent(
+        tenant_key_hash=tenant_fingerprint or "",
+        conversation_id=conversation_id,
+        awb=awb,
+        model=model or "",
+        error_type=error_type or "llm_unavailable",
+    )
+    session.add(row)
+    session.commit()
+    session.refresh(row)
+    return row
+
+
+def _eligible_ops_shipment_filters(tenant_fingerprint: str | None = None) -> list[Any]:
+    """Scope Ops shipment metrics/analytics to non-eval shipments (web_chat or uncontacted)."""
+    has_web_chat = exists().where(
+        Conversation.awb == Shipment.awb,
+        Conversation.channel == "web_chat",
+    )
+    has_non_web_chat = exists().where(
+        Conversation.awb == Shipment.awb,
+        Conversation.channel != "web_chat",
+    )
+    filters: list[Any] = [or_(has_web_chat, ~has_non_web_chat)]
+    if tenant_fingerprint is not None:
+        filters.append(Shipment.tenant_fingerprint == tenant_fingerprint)
+    return filters
+
+
+def _eligible_ops_conversation_filters(
+    tenant_fingerprint: str | None = None,
+) -> list[Any]:
+    """Scope Ops conversation queries strictly to channel='web_chat' (excludes eval)."""
+    filters: list[Any] = [Conversation.channel == "web_chat"]
+    if tenant_fingerprint is not None:
+        filters.append(Conversation.tenant_fingerprint == tenant_fingerprint)
+    return filters
+
+
+def get_ops_metrics(
+    session: Session,
+    *,
+    tenant_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Compute M5 Ops Console metrics strictly in SQL over non-eval (web_chat) scope.
+
+    - contacted: web_chat shipments with at least one agent message
     - resolved: rescued + rto_confirmed + opted_out (rescued = recovery action written to TMS)
     - median_time_to_resolve_seconds: median (resolved_at - shipment.attempted_at)
     """
-    shipments = session.query(Shipment).all()
-    total_shipments = len(shipments)
+    ship_filters = _eligible_ops_shipment_filters(tenant_fingerprint)
+    conv_filters = _eligible_ops_conversation_filters(tenant_fingerprint)
 
-    contacted_awbs = {
-        row[0]
-        for row in (
-            session.query(Conversation.awb)
-            .join(Message, Message.conversation_id == Conversation.id)
-            .filter(Message.sender == "agent")
-            .distinct()
-            .all()
-        )
-    }
-    contacted = len(contacted_awbs)
+    counts_row = session.execute(
+        select(
+            func.count(Shipment.awb),
+            func.coalesce(
+                func.sum(case((Shipment.status == "rescued", 1), else_=0)), 0
+            ),
+            func.coalesce(
+                func.sum(case((Shipment.status == "rto_confirmed", 1), else_=0)), 0
+            ),
+            func.coalesce(
+                func.sum(case((Shipment.status == "opted_out", 1), else_=0)), 0
+            ),
+            func.coalesce(
+                func.sum(case((Shipment.status == "escalated_ops", 1), else_=0)), 0
+            ),
+            func.coalesce(
+                func.sum(case((Shipment.status == "closed_abusive", 1), else_=0)), 0
+            ),
+        ).where(*ship_filters)
+    ).one()
 
-    rescued = sum(1 for s in shipments if s.status == "rescued")
-    rto_confirmed = sum(1 for s in shipments if s.status == "rto_confirmed")
-    opted_out = sum(1 for s in shipments if s.status == "opted_out")
-    escalated_ops = sum(1 for s in shipments if s.status == "escalated_ops")
-    closed_abusive = sum(1 for s in shipments if s.status == "closed_abusive")
+    total_shipments = int(counts_row[0] or 0)
+    rescued = int(counts_row[1] or 0)
+    rto_confirmed = int(counts_row[2] or 0)
+    opted_out = int(counts_row[3] or 0)
+    escalated_ops = int(counts_row[4] or 0)
+    closed_abusive = int(counts_row[5] or 0)
     resolved = rescued + rto_confirmed + opted_out
+
+    contacted = int(
+        session.execute(
+            select(func.count(func.distinct(Conversation.awb)))
+            .select_from(Conversation)
+            .join(Message, Message.conversation_id == Conversation.id)
+            .where(*conv_filters, Message.sender == "agent")
+        ).scalar_one()
+        or 0
+    )
     rescued_pct = round((rescued / contacted) * 100.0, 1) if contacted > 0 else 0.0
 
-    # Compute median time to resolve from shipment attempted_at -> conversation resolved_at
-    resolved_awbs = {
-        s.awb: s for s in shipments if s.status in RESOLVED_SHIPMENT_STATUSES
-    }
-    durations: list[float] = []
-    if resolved_awbs:
-        resolved_convs = (
-            session.query(Conversation)
-            .filter(
-                Conversation.awb.in_(list(resolved_awbs.keys())),
-                Conversation.resolved_at.is_not(None),
-            )
-            .order_by(Conversation.resolved_at.desc())
-            .all()
+    # Fetch only scalar timestamps for resolved web_chat shipments to compute median
+    resolved_rows = session.execute(
+        select(
+            Conversation.awb,
+            Shipment.attempted_at,
+            Conversation.resolved_at,
         )
-        seen_awbs: set[str] = set()
-        for conv in resolved_convs:
-            if conv.awb in seen_awbs:
-                continue
-            seen_awbs.add(conv.awb)
-            shipment = resolved_awbs[conv.awb]
-            attempted_dt = _parse_iso_dt(shipment.attempted_at)
-            resolved_dt = conv.resolved_at
-            if attempted_dt is None or resolved_dt is None:
-                continue
-            if resolved_dt.tzinfo is None:
-                resolved_dt = resolved_dt.replace(tzinfo=timezone.utc)
-            durations.append((resolved_dt - attempted_dt).total_seconds())
+        .select_from(Conversation)
+        .join(Shipment, Conversation.awb == Shipment.awb)
+        .where(
+            *conv_filters,
+            Shipment.status.in_(list(RESOLVED_SHIPMENT_STATUSES)),
+            Conversation.resolved_at.is_not(None),
+        )
+        .order_by(Conversation.resolved_at.desc())
+    ).all()
+
+    durations: list[float] = []
+    seen_awbs: set[str] = set()
+    for awb, attempted_at_str, resolved_dt in resolved_rows:
+        if awb in seen_awbs:
+            continue
+        seen_awbs.add(awb)
+        attempted_dt = _parse_iso_dt(attempted_at_str)
+        if attempted_dt is None or resolved_dt is None:
+            continue
+        if resolved_dt.tzinfo is None:
+            resolved_dt = resolved_dt.replace(tzinfo=timezone.utc)
+        durations.append((resolved_dt - attempted_dt).total_seconds())
 
     median_resolve = float(median(durations)) if durations else None
 
@@ -700,43 +814,239 @@ def get_sanitized_writebacks(
     ]
 
 
-def get_ops_breakdowns(session: Session) -> dict[str, Any]:
-    """Compute live reason-code and language breakdowns from persisted shipments/conversations."""
-    reason_counts: dict[str, dict[str, int]] = {}
-    shipments = session.query(Shipment).all()
-    for s in shipments:
-        bucket = reason_counts.setdefault(
-            s.reason_code or "UNKNOWN",
-            {"total": 0, "rescued": 0, "rto_confirmed": 0, "opted_out": 0, "open_or_active": 0},
-        )
-        bucket["total"] += 1
-        if s.status == "rescued":
-            bucket["rescued"] += 1
-        elif s.status == "rto_confirmed":
-            bucket["rto_confirmed"] += 1
-        elif s.status == "opted_out":
-            bucket["opted_out"] += 1
-        else:
-            bucket["open_or_active"] += 1
+def get_ops_breakdowns(
+    session: Session,
+    *,
+    tenant_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Compute live reason-code and language breakdowns in SQL (web_chat scope only)."""
+    ship_filters = _eligible_ops_shipment_filters(tenant_fingerprint)
+    conv_filters = _eligible_ops_conversation_filters(tenant_fingerprint)
 
-    lang_counts: dict[str, dict[str, int]] = {}
-    conv_rows = (
-        session.query(Conversation, Shipment)
-        .join(Shipment, Conversation.awb == Shipment.awb)
-        .all()
-    )
-    for conv, ship in conv_rows:
-        lang = conv.language or "en"
-        lb = lang_counts.setdefault(
-            lang, {"conversations": 0, "rescued": 0, "human_takeover": 0}
+    reason_rows = session.execute(
+        select(
+            func.coalesce(Shipment.reason_code, "UNKNOWN"),
+            func.count(Shipment.awb),
+            func.coalesce(
+                func.sum(case((Shipment.status == "rescued", 1), else_=0)), 0
+            ),
+            func.coalesce(
+                func.sum(case((Shipment.status == "rto_confirmed", 1), else_=0)), 0
+            ),
+            func.coalesce(
+                func.sum(case((Shipment.status == "opted_out", 1), else_=0)), 0
+            ),
+            func.coalesce(
+                func.sum(case((Shipment.status == "escalated_ops", 1), else_=0)), 0
+            ),
         )
-        lb["conversations"] += 1
-        if ship.status == "rescued":
-            lb["rescued"] += 1
-        if conv.human_takeover:
-            lb["human_takeover"] += 1
+        .where(*ship_filters)
+        .group_by(func.coalesce(Shipment.reason_code, "UNKNOWN"))
+    ).all()
+
+    contacted_reason_rows = session.execute(
+        select(
+            func.coalesce(Shipment.reason_code, "UNKNOWN"),
+            func.count(func.distinct(Shipment.awb)),
+        )
+        .select_from(Shipment)
+        .where(
+            *ship_filters,
+            exists().where(
+                Conversation.awb == Shipment.awb,
+                Conversation.channel == "web_chat",
+                Message.conversation_id == Conversation.id,
+                Message.sender == "agent",
+            ),
+        )
+        .group_by(func.coalesce(Shipment.reason_code, "UNKNOWN"))
+    ).all()
+    contacted_by_reason = {str(r[0]): int(r[1] or 0) for r in contacted_reason_rows}
+
+    by_reason: list[dict[str, Any]] = []
+    reason_counts: dict[str, dict[str, int]] = {}
+    for reason_code, total_cnt, rescued_cnt, rto_cnt, opt_cnt, esc_cnt in sorted(
+        reason_rows, key=lambda x: str(x[0])
+    ):
+        rc = str(reason_code)
+        tot = int(total_cnt or 0)
+        res = int(rescued_cnt or 0)
+        rto = int(rto_cnt or 0)
+        opt = int(opt_cnt or 0)
+        esc = int(esc_cnt or 0)
+        cont = contacted_by_reason.get(rc, 0)
+        by_reason.append(
+            {
+                "reason_code": rc,
+                "total": tot,
+                "contacted": cont,
+                "rescued": res,
+                "rto_confirmed": rto,
+                "escalated_ops": esc,
+                "opted_out": opt,
+                "rescued_pct": round((res / cont) * 100.0, 1) if cont > 0 else 0.0,
+            }
+        )
+        reason_counts[rc] = {
+            "total": tot,
+            "rescued": res,
+            "rto_confirmed": rto,
+            "opted_out": opt,
+            "open_or_active": max(0, tot - (res + rto + opt)),
+        }
+
+    lang_rows = session.execute(
+        select(
+            func.coalesce(Conversation.language, "en"),
+            func.count(Conversation.id),
+            func.coalesce(
+                func.sum(case((Shipment.status == "rescued", 1), else_=0)), 0
+            ),
+            func.coalesce(
+                func.sum(case((Conversation.human_takeover.is_(True), 1), else_=0)), 0
+            ),
+        )
+        .select_from(Conversation)
+        .join(Shipment, Conversation.awb == Shipment.awb)
+        .where(*conv_filters)
+        .group_by(func.coalesce(Conversation.language, "en"))
+    ).all()
+
+    by_language: list[dict[str, Any]] = []
+    lang_counts: dict[str, dict[str, int]] = {}
+    for lang, conv_cnt, rescued_cnt, takeover_cnt in sorted(
+        lang_rows, key=lambda x: str(x[0])
+    ):
+        lc = str(lang)
+        tot = int(conv_cnt or 0)
+        res = int(rescued_cnt or 0)
+        to = int(takeover_cnt or 0)
+        by_language.append(
+            {
+                "language": lc,
+                "total": tot,
+                "rescued": res,
+                "human_takeover": to,
+                "rescued_pct": round((res / tot) * 100.0, 1) if tot > 0 else 0.0,
+            }
+        )
+        lang_counts[lc] = {
+            "conversations": tot,
+            "rescued": res,
+            "human_takeover": to,
+        }
 
     return {
+        "by_reason": by_reason,
+        "by_language": by_language,
         "by_reason_code": reason_counts,
-        "by_language": lang_counts,
+        "by_language_map": lang_counts,
+    }
+
+
+def get_ops_analytics(
+    session: Session,
+    *,
+    tenant_fingerprint: str | None = None,
+) -> dict[str, Any]:
+    """Compute tenant-scoped G1 analytics strictly in SQL over channel='web_chat'."""
+    metrics = get_ops_metrics(session, tenant_fingerprint=tenant_fingerprint)
+    breakdowns = get_ops_breakdowns(session, tenant_fingerprint=tenant_fingerprint)
+    conv_filters = _eligible_ops_conversation_filters(tenant_fingerprint)
+
+    replied = int(
+        session.execute(
+            select(func.count(func.distinct(Conversation.id)))
+            .select_from(Conversation)
+            .join(Message, Message.conversation_id == Conversation.id)
+            .where(*conv_filters, Message.sender == "customer")
+        ).scalar_one()
+        or 0
+    )
+
+    usage_row = session.execute(
+        select(
+            func.count(LlmUsageEvent.id),
+            func.coalesce(func.sum(LlmUsageEvent.prompt_tokens), 0),
+            func.coalesce(func.sum(LlmUsageEvent.completion_tokens), 0),
+            func.coalesce(func.sum(LlmUsageEvent.total_tokens), 0),
+            func.coalesce(func.sum(LlmUsageEvent.cost_inr), 0.0),
+        )
+        .select_from(LlmUsageEvent)
+        .join(Conversation, LlmUsageEvent.conversation_id == Conversation.id)
+        .where(*conv_filters)
+    ).one()
+
+    total_llm_calls = int(usage_row[0] or 0)
+    total_prompt_tokens = int(usage_row[1] or 0)
+    total_completion_tokens = int(usage_row[2] or 0)
+    total_tokens = int(usage_row[3] or 0)
+    raw_cost_inr = float(usage_row[4] or 0.0)
+
+    llm_failures = int(
+        session.execute(
+            select(func.count(LlmFailureEvent.id))
+            .select_from(LlmFailureEvent)
+            .join(Conversation, LlmFailureEvent.conversation_id == Conversation.id)
+            .where(*conv_filters)
+        ).scalar_one()
+        or 0
+    )
+
+    has_usage_event = exists().where(LlmUsageEvent.conversation_id == Conversation.id)
+    det_row = session.execute(
+        select(
+            func.count(Conversation.id),
+            func.coalesce(
+                func.sum(case((~has_usage_event, 1), else_=0)),
+                0,
+            ),
+        ).where(
+            *conv_filters,
+            Conversation.state.in_(("resolved", "opted_out")),
+        )
+    ).one()
+
+    resolved_convs = int(det_row[0] or 0)
+    deterministic_resolved_convs = int(det_row[1] or 0)
+    deterministic_resolution_pct = (
+        round((deterministic_resolved_convs / resolved_convs) * 100.0, 1)
+        if resolved_convs > 0
+        else 0.0
+    )
+
+    rescued = int(metrics["rescued"])
+    total_cost_inr = round(raw_cost_inr, 4)
+    cost_per_rescued_inr = round(raw_cost_inr / rescued, 4) if rescued > 0 else 0.0
+
+    funnel = {
+        **metrics,
+        "replied": replied,
+    }
+
+    return {
+        "data_scope": OPS_DATA_SCOPE,
+        "metrics": metrics,
+        "funnel": funnel,
+        "by_reason": breakdowns["by_reason"],
+        "by_language": breakdowns["by_language"],
+        "unit_economics": {
+            "total_llm_calls": total_llm_calls,
+            "llm_failures": llm_failures,
+            "total_prompt_tokens": total_prompt_tokens,
+            "total_completion_tokens": total_completion_tokens,
+            "total_tokens": total_tokens,
+            "llm_list_price_cost_inr": total_cost_inr,
+            "free_tier_billed_inr": 0.0,
+            "total_cost_inr": total_cost_inr,
+            "cost_per_rescued_inr": cost_per_rescued_inr,
+            "free_tier_cost_per_rescued_inr": 0.0,
+            "target_cost_per_rescued_inr": 10.0,
+            "cost_per_rescued_note": "LLM only; excludes hosting and messaging (INR 10 target is all-in)",
+            "deterministic_resolution_pct": deterministic_resolution_pct,
+            "resolved_conversations": resolved_convs,
+            "deterministic_resolved_conversations": deterministic_resolved_convs,
+            "potential_rto_cost_avoided_inr": round(rescued * 175.0, 2),
+            "potential_rto_cost_avoided_note": "unverified: counts write-backs, not confirmed deliveries (INR 175 midpoint of INR 150-200/RTO; non-eval web_chat only)",
+        },
     }

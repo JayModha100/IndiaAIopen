@@ -30,13 +30,15 @@ flowchart LR
 
 ### 1. Database Layer & Persistent Schema (`app/db.py`, `app/models.py`, `app/ledger.py`)
 - **Engine & URL Normalization (`app/db.py`):** `normalize_database_url()` rewrites `postgres://` and `postgresql://` URLs to `postgresql+psycopg://` (using `psycopg[binary]==3.3.10`) and configures `pool_pre_ping=True` for non-SQLite engines to survive serverless Neon Postgres connection drops. SQLite uses `check_same_thread=False`.
-- **Tables (6 models):**
+- **Tables (8 models):**
   - `shipments`: AWB primary key, `tenant_fingerprint` (SHA-256 of tenant key), reason code, `attempt_no`, `attempted_at`, customer metadata, corrected address fields, `status` (`open`, `in_progress`, `rescued`, `rto_confirmed`, `opted_out`, `escalated_ops`, `closed_abusive`), and `outcome_action`.
   - `conversations`: UUID4 string PK, foreign key to `shipments.awb`, `tenant_fingerprint`, `channel` (`web_chat` | `eval`), `language` (`en` | `hinglish` | `hi` | `ta`), `state`, `pending_action_json`, `reminder_sent`, `human_takeover`, `opted_out`, `eval_tms_api_key` (cleared to `NULL` on closure/escalation, excluded from serializers/API outputs).
   - `messages`: stores both `text` (for Ops display via `textContent`) and `redacted_text` (via `redact_pii()`).
   - `timeline_events`: append-only per-AWB audit log whose `summary` and `metadata_json` are sanitized via `sanitize_metadata()` + `redact_pii()`.
   - `phone_opt_outs`: permanent `(tenant_fingerprint, normalized_phone)` suppression registry surviving shipment phone edits and re-attempts.
   - `writeback_ledger`: persistent idempotency table storing `idempotency_key` (UUID4), non-unique indexed `intent_hash`, serialized request body, `status` (`pending`, `succeeded`, `failed_permanent`, `ambiguous`, `superseded`), attempt counter, and cached response body.
+  - `llm_usage_events`: restart-persistent, zero-PII token and cost ledger per successful Gemini call (`tenant_key_hash`, `conversation_id`, `awb`, `model`, `prompt_tokens`, `completion_tokens = candidatesTokenCount + thoughtsTokenCount`, `total_tokens`, `cost_inr` computed from explicit pricing env vars with no model defaults).
+  - `llm_failure_events`: restart-persistent counter table recording failed/timed-out LLM attempts without tokens or PII (`llm_failures`).
 - **Cross-Tenant & Stale-Attempt Guards (`app/state_store.py`):** `upsert_shipment_from_ndr()` rejects cross-tenant AWB collisions (`TenantMismatchError`), ignores stale older attempts (`attempt_no < existing.attempt_no`), preserves `address_corrected` and terminal outcomes, and reopens eligible shipments only on higher attempt numbers when the phone is not opted out.
 
 ### 2. Resilient TMS Client (`app/tms_client.py`, `app/validators.py`)
@@ -57,7 +59,10 @@ flowchart LR
 ### 4. Poller, Ops Console, Customer Chat & Webhooks (`app/poller.py`, `app/ops_routes.py`, `app/static/`)
 - **Capped Full-Pagination Poller:** `poll_open_ndrs()` fetches all pages (`next_page is None`) at `LOW` priority, skips opted-out phones, caps newly initiated `web_chat` conversations per poll (`MAX_NEW_CONVERSATIONS_PER_POLL`), and leaves uncontacted shipments in `open` status (not counted as `contacted` in `get_ops_metrics()`).
 - **Reminder & Escalation Sweep:** `sweep_no_reply_reminders()` inspects only `channel == "web_chat"` conversations matching the active tenant whose last message is from `sender == "agent"`. Sends at most **1** reminder (`REMINDER_AFTER_MINUTES`); if the customer replies after that reminder, the historical `reminder_sent` deadline is invalidated so escalation (`ESCALATE_AFTER_MINUTES`) is measured from the subsequent unanswered agent reply without sending a second reminder.
-- **Channel & Auth Boundaries:**
+- **Channel, Tenant & Cost Analytics Boundaries (`app/state_store.py`, `app/ops_routes.py`):**
+  - Ops metrics (`GET /api/ops/metrics`), Ops analytics (`GET /api/ops/analytics`), and the Ops Queue count strictly `channel == "web_chat"` scoped to the active Ops `tenant_fingerprint` (`eval` conversations, eval `LlmUsageEvent`/`LlmFailureEvent` rows, and eval-only shipments are excluded everywhere).
+  - All analytics metrics (funnel, reason-code breakdown, language breakdown, LLM usage/failure sums, and `deterministic_resolution_pct = resolved web_chat conversations with 0 LlmUsageEvent rows / resolved web_chat conversations`) are aggregated directly in SQL (`GROUP BY`, `COUNT`, `SUM`, `CASE`, `EXISTS`).
+  - Pricing requires explicit `LLM_INPUT_COST_PER_1M_USD`, `LLM_OUTPUT_COST_PER_1M_USD`, and `USD_TO_INR` env vars (checked 2026-12-22 against <https://ai.google.dev/gemini-api/docs/pricing>: `gemini-3.1-flash-lite` $0.25/$1.50 per 1M tokens; `gemini-2.5-flash` $0.30/$2.50 per 1M tokens) and fails loudly if unset when `LLM_API_KEY` is configured.
   - `/` and `/api/ops/*` enforce constant-time HTTP Basic Auth (`OPS_USERNAME`, `OPS_PASSWORD`), refusing access when `OPS_PASSWORD` is unset. Escalated conversations (`escalated_ops`) allow authenticated human takeover and `human_ops` replies, while `resolved`, `opted_out`, and `closed_abusive` terminal states remain locked (`409`).
   - `/chat` and `/api/chat/*` enforce UUID validation, isolate `web_chat` from `eval` conversations (`404`), rate-limit public sandbox demo creation, and require Ops Basic Auth when opening by arbitrary `awb`.
   - Frontend templates ([`index.html`](app/static/index.html), [`chat.html`](app/static/chat.html)) use Tailwind CDN + Vanilla JS and render all dynamic fields exclusively with `textContent` (no `innerHTML`).

@@ -5,12 +5,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import json
 import logging
+import math
 import time
 from typing import Any
 
 import httpx
 
-from app.config import settings
+import app.config as config_module
 from app.pii import is_safe_for_llm
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,64 @@ class LLMClassification:
     date_str: str | None = None
     slot: str | None = None
     reply_text: str | None = None
+    model: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    cost_inr: float = 0.0
+
+
+def compute_cost_inr(
+    prompt_tokens: int,
+    completion_tokens: int,
+    input_rate_usd: float | None,
+    output_rate_usd: float | None,
+    usd_to_inr: float | None,
+) -> float:
+    """Compute list-price LLM cost in INR from explicit rates (fails loudly if unset)."""
+    if input_rate_usd is None or output_rate_usd is None or usd_to_inr is None:
+        raise ValueError(
+            "LLM pricing inputs (input_rate_usd, output_rate_usd, usd_to_inr) must all be provided; no defaults exist."
+        )
+    if prompt_tokens < 0 or completion_tokens < 0:
+        raise ValueError("Token counts must be non-negative.")
+    for label, val in (
+        ("input_rate_usd", input_rate_usd),
+        ("output_rate_usd", output_rate_usd),
+        ("usd_to_inr", usd_to_inr),
+    ):
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"{label} must be a finite non-negative number.")
+
+    usd_cost = (
+        (prompt_tokens / 1_000_000.0) * input_rate_usd
+        + (completion_tokens / 1_000_000.0) * output_rate_usd
+    )
+    return round(usd_cost * usd_to_inr, 8)
+
+
+def _extract_usage_tokens(raw_data: dict[str, Any]) -> tuple[int, int, int, bool]:
+    """Extract (prompt_tokens, completion_tokens, total_tokens, has_usage) from Gemini usageMetadata.
+
+    Output/completion tokens equal candidatesTokenCount + thoughtsTokenCount.
+    """
+    usage = raw_data.get("usageMetadata")
+    if not isinstance(usage, dict):
+        return 0, 0, 0, False
+
+    def _int_field(key: str) -> int:
+        val = usage.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return val
+        return 0
+
+    prompt_tokens = _int_field("promptTokenCount")
+    candidates_tokens = _int_field("candidatesTokenCount")
+    thoughts_tokens = _int_field("thoughtsTokenCount")
+    completion_tokens = candidates_tokens + thoughts_tokens
+    raw_total = _int_field("totalTokenCount")
+    total_tokens = raw_total if raw_total > 0 else (prompt_tokens + completion_tokens)
+    return prompt_tokens, completion_tokens, total_tokens, True
 
 
 def _parse_retry_after(header_value: str | None) -> float:
@@ -96,9 +155,12 @@ class GeminiLLMClient:
         transport: httpx.AsyncBaseTransport | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
         clock_fn: Callable[[], float] = time.monotonic,
+        input_cost_per_1m_usd: float | None = None,
+        output_cost_per_1m_usd: float | None = None,
+        usd_to_inr: float | None = None,
     ) -> None:
-        self._api_key = settings.llm_api_key if api_key is None else api_key
-        self._model = settings.llm_model if model is None else model
+        self._api_key = config_module.settings.llm_api_key if api_key is None else api_key
+        self._model = config_module.settings.llm_model if model is None else model
         self._base_url = base_url.rstrip("/")
         self._max_retries = max_retries
         self._base_backoff_seconds = base_backoff_seconds
@@ -106,10 +168,30 @@ class GeminiLLMClient:
         self._transport = transport
         self._sleep_fn = sleep_fn
         self._clock_fn = clock_fn
+        self._input_cost_per_1m_usd = input_cost_per_1m_usd
+        self._output_cost_per_1m_usd = output_cost_per_1m_usd
+        self._usd_to_inr = usd_to_inr
 
     @property
     def model(self) -> str:
         return self._model
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self._api_key and self._model)
+
+    def _resolve_pricing(self) -> tuple[float | None, float | None, float | None]:
+        return (
+            config_module.settings.llm_input_cost_per_1m_usd
+            if self._input_cost_per_1m_usd is None
+            else self._input_cost_per_1m_usd,
+            config_module.settings.llm_output_cost_per_1m_usd
+            if self._output_cost_per_1m_usd is None
+            else self._output_cost_per_1m_usd,
+            config_module.settings.usd_to_inr
+            if self._usd_to_inr is None
+            else self._usd_to_inr,
+        )
 
     async def classify_and_extract(
         self,
@@ -126,6 +208,15 @@ class GeminiLLMClient:
         """Classify redacted free text via Gemini REST API, returning None on any failure."""
         if not self._api_key or not self._model:
             return None
+
+        in_rate, out_rate, fx_rate = self._resolve_pricing()
+        if self._transport is None and (
+            in_rate is None or out_rate is None or fx_rate is None
+        ):
+            raise ValueError(
+                "Missing required LLM pricing configuration (LLM_INPUT_COST_PER_1M_USD, "
+                "LLM_OUTPUT_COST_PER_1M_USD, USD_TO_INR)."
+            )
 
         ctx = conversation_context or {"reason_code": reason_code}
         if not is_safe_for_llm(redacted_text, ctx):
@@ -279,6 +370,28 @@ class GeminiLLMClient:
                         if not isinstance(reply_text, str) or not reply_text.strip():
                             reply_text = None
 
+                        prompt_tokens, completion_tokens, total_tokens, has_usage = (
+                            _extract_usage_tokens(raw_json)
+                        )
+                        if has_usage:
+                            cost_inr = compute_cost_inr(
+                                prompt_tokens,
+                                completion_tokens,
+                                in_rate,
+                                out_rate,
+                                fx_rate,
+                            )
+                        else:
+                            cost_inr = (
+                                compute_cost_inr(0, 0, in_rate, out_rate, fx_rate)
+                                if (
+                                    in_rate is not None
+                                    and out_rate is not None
+                                    and fx_rate is not None
+                                )
+                                else 0.0
+                            )
+
                         return LLMClassification(
                             intent=intent,
                             language=detected_lang,
@@ -286,6 +399,11 @@ class GeminiLLMClient:
                             date_str=date_str,
                             slot=slot,
                             reply_text=reply_text,
+                            model=self._model,
+                            prompt_tokens=prompt_tokens,
+                            completion_tokens=completion_tokens,
+                            total_tokens=total_tokens,
+                            cost_inr=cost_inr,
                         )
         except TimeoutError:
             logger.warning(

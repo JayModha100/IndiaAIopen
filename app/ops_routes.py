@@ -38,7 +38,7 @@ from app.state_store import (
     append_timeline_event,
     compute_rto_risk,
     create_conversation,
-    get_ops_breakdowns,
+    get_ops_analytics,
     get_ops_metrics,
     get_resolution_source,
     get_sanitized_writebacks,
@@ -117,7 +117,14 @@ def _get_tms_client(request: Request) -> TMSClient:
 def _get_llm_client(request: Request) -> GeminiLLMClient | None:
     if hasattr(request.app.state, "llm_client"):
         return request.app.state.llm_client
-    client = GeminiLLMClient()
+    rs = get_runtime_settings(request)
+    client = GeminiLLMClient(
+        api_key=rs.llm_api_key,
+        model=rs.llm_model,
+        input_cost_per_1m_usd=rs.llm_input_cost_per_1m_usd,
+        output_cost_per_1m_usd=rs.llm_output_cost_per_1m_usd,
+        usd_to_inr=rs.usd_to_inr,
+    )
     request.app.state.llm_client = client
     return client
 
@@ -374,10 +381,16 @@ def ops_metrics(
     request: Request,
     _ops_user: str = Depends(require_ops_auth),
 ) -> dict[str, Any]:
-    """Return live M5 Ops metrics."""
+    """Return live M5 Ops metrics strictly scoped to the active tenant and web_chat channel."""
+    runtime_settings = get_runtime_settings(request)
+    tenant_fp = (
+        compute_api_key_fingerprint(runtime_settings.tms_api_key)
+        if runtime_settings.tms_api_key
+        else None
+    )
     session_factory = _get_session_factory(request)
     with session_factory() as session:
-        return get_ops_metrics(session)
+        return get_ops_metrics(session, tenant_fingerprint=tenant_fp)
 
 
 @router.get("/api/ops/analytics")
@@ -385,13 +398,16 @@ def ops_analytics(
     request: Request,
     _ops_user: str = Depends(require_ops_auth),
 ) -> dict[str, Any]:
-    """Return live Ops metrics alongside reason-code and language breakdowns."""
+    """Return tenant-scoped G1 analytics (funnel, breakdowns, LLM usage/cost, unit economics)."""
+    runtime_settings = get_runtime_settings(request)
+    tenant_fp = (
+        compute_api_key_fingerprint(runtime_settings.tms_api_key)
+        if runtime_settings.tms_api_key
+        else None
+    )
     session_factory = _get_session_factory(request)
     with session_factory() as session:
-        return {
-            "metrics": get_ops_metrics(session),
-            **get_ops_breakdowns(session),
-        }
+        return get_ops_analytics(session, tenant_fingerprint=tenant_fp)
 
 
 @router.get("/api/ops/system-health")
@@ -445,11 +461,20 @@ def list_ops_conversations(
 ) -> dict[str, Any]:
     """Return filterable conversation list joined with shipment summary, priority, and latest message."""
     runtime_settings = get_runtime_settings(request)
+    tenant_fp = (
+        compute_api_key_fingerprint(runtime_settings.tms_api_key)
+        if runtime_settings.tms_api_key
+        else None
+    )
     session_factory = _get_session_factory(request)
     with session_factory() as session:
-        query = session.query(Conversation, Shipment).join(
-            Shipment, Conversation.awb == Shipment.awb
+        query = (
+            session.query(Conversation, Shipment)
+            .join(Shipment, Conversation.awb == Shipment.awb)
+            .filter(Conversation.channel == "web_chat")
         )
+        if tenant_fp is not None:
+            query = query.filter(Conversation.tenant_fingerprint == tenant_fp)
         if status:
             statuses = [part.strip() for part in status.split(",") if part.strip()]
             if statuses:

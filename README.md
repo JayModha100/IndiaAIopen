@@ -6,12 +6,12 @@ Automated, multilingual Cash-on-Delivery (COD) Non-Delivery Report (NDR) recover
 
 ---
 
-## Live Deployment Links (Step 6B)
+## Live Deployment Links
 
-- **Live Base URL:** `<TO_BE_FILLED_IN_STEP_6B>` (Render free Docker web service + Neon Postgres)
-- **Ops Console (`/`):** `<LIVE_BASE_URL>/` *(protected by HTTP Basic Auth; username `ops`, password provided in the submission notes — use standard browser Basic Auth prompt, never embed credentials in URLs)*
-- **Customer Web Chat Simulator (`/chat`):** `<LIVE_BASE_URL>/chat`
-- **Health Check (`/health`):** `<LIVE_BASE_URL>/health`
+- **Live Base URL:** `https://indiaaiopen.onrender.com` (Render free Docker web service + Neon Postgres + `gemini-3.1-flash-lite`)
+- **Ops Console (`/`):** `https://indiaaiopen.onrender.com/` *(protected by HTTP Basic Auth; credentials provided in the submission notes — use standard browser Basic Auth prompt, never embed credentials in URLs)*
+- **Customer Web Chat Simulator (`/chat`):** `https://indiaaiopen.onrender.com/chat`
+- **Health Check (`/health`):** `https://indiaaiopen.onrender.com/health`
 
 ---
 
@@ -22,8 +22,8 @@ Automated, multilingual Cash-on-Delivery (COD) Non-Delivery Report (NDR) recover
 | **M1 — Discovery & Scope** | Problem baseline, pilot targets, risk register, STOP/refusal/abuse policy | [`docs/discovery.md`](docs/discovery.md) |
 | **M2 — Resilient TMS Client & Ledger** | 30 rpm per-key priority rate limiter (`HIGH` writes/AWB/pincode over `LOW` polling), `429` `Retry-After`, `5xx`/timeout backoff, full pagination, restart-persistent `writeback_ledger` with UUID `Idempotency-Key`, IST validator | [`app/tms_client.py`](app/tms_client.py), [`app/ledger.py`](app/ledger.py), [`app/validators.py`](app/validators.py), [`app/db.py`](app/db.py), [`scripts/probe_tms.py`](scripts/probe_tms.py) |
 | **M3/M4 — Multilingual Agent & Eval Hooks** | Hybrid deterministic + Gemini (`LLM_MODEL`) agent across `en`, `hinglish`, `hi`, `ta`; confirmation-before-write; `STOP` opt-out; no-promise guardrail; env-gated `/api/eval/*` | [`app/agent.py`](app/agent.py), [`app/llm_client.py`](app/llm_client.py), [`app/main.py`](app/main.py) |
-| **M5 — Ops Console, Customer Chat & Poller** | Basic-auth Ops Console (`/` + `/api/ops/*`), UUID-gated public Customer Chat (`/chat` + `/api/chat/*`), token-authenticated TMS webhook (`/api/webhooks/ndr`), capped `poll_open_ndrs` + reminder sweep | [`app/ops_routes.py`](app/ops_routes.py), [`app/poller.py`](app/poller.py), [`app/static/index.html`](app/static/index.html), [`app/static/chat.html`](app/static/chat.html) |
-| **M6 — Security, Privacy & Packaging** | Local address/pincode parser + fail-closed `is_safe_for_llm`, PII masking in DB/timelines/UI (`textContent`), single-worker Render Docker packaging + Neon Postgres URL normalization + live smoke check | [`app/pii.py`](app/pii.py), [`app/models.py`](app/models.py), [`app/state_store.py`](app/state_store.py), [`Dockerfile`](Dockerfile), [`scripts/smoke_live.py`](scripts/smoke_live.py) |
+| **M5 — Ops Console, Customer Chat & Poller** | Basic-auth Ops Console (`/` + `/api/ops/*` including SQL-aggregated `GET /api/ops/analytics` & `GET /api/ops/system-health`), UUID-gated public Customer Chat (`/chat` + `/api/chat/*`), token-authenticated TMS webhook (`/api/webhooks/ndr`), capped `poll_open_ndrs` + reminder sweep | [`app/ops_routes.py`](app/ops_routes.py), [`app/poller.py`](app/poller.py), [`app/static/index.html`](app/static/index.html), [`app/static/chat.html`](app/static/chat.html) |
+| **M6 & G1 — Security, Cost Telemetry & Eval Harness** | Local address/pincode parser + fail-closed `is_safe_for_llm`, PII masking in DB/timelines/UI (`textContent`), real Gemini `usageMetadata` token/INR list-price persistence (`LlmUsageEvent`) & failure counter (`LlmFailureEvent`), reproducible 300+45 eval harness, single-worker Docker + Neon packaging | [`app/pii.py`](app/pii.py), [`app/models.py`](app/models.py), [`app/state_store.py`](app/state_store.py), [`Dockerfile`](Dockerfile), [`scripts/smoke_live.py`](scripts/smoke_live.py), [`scripts/eval_harness.py`](scripts/eval_harness.py) |
 
 ---
 
@@ -84,6 +84,24 @@ Defined in [`app/config.py`](app/config.py) and [`.env.example`](.env.example):
 | `OPS_USERNAME` | `ops` | HTTP Basic Auth username for `/` and `/api/ops/*` |
 | `OPS_PASSWORD` | `""` | HTTP Basic Auth password (must be set; empty password refuses all Ops access with `401`; value provided in the submission notes) |
 | `WEBHOOK_SECRET` | `""` | Shared secret token required in URL on `POST /api/webhooks/ndr?token=...` or `/api/webhooks/ndr/{token}` |
+| `LLM_INPUT_COST_PER_1M_USD` | `None` (required when `LLM_API_KEY` set) | Input USD per 1M tokens — **no model defaults**; fails loudly if unset when `LLM_API_KEY` is set |
+| `LLM_OUTPUT_COST_PER_1M_USD` | `None` (required when `LLM_API_KEY` set) | Output USD per 1M tokens (applied to `candidatesTokenCount + thoughtsTokenCount`) — **no model defaults**; fails loudly if unset when `LLM_API_KEY` is set |
+| `USD_TO_INR` | `None` (required when `LLM_API_KEY` set) | INR per 1 USD exchange rate — **no defaults**; fails loudly if unset when `LLM_API_KEY` is set |
+
+#### Gemini Pricing Configuration (Checked 2026-12-22)
+
+Official pricing reference: <https://ai.google.dev/gemini-api/docs/pricing> (checked **2026-12-22**).
+
+Pricing variables intentionally have **no defaults** tied to a model and `load_settings()` / `GeminiLLMClient` fail loudly if `LLM_API_KEY` is set without all three pricing env vars:
+- **`gemini-3.1-flash-lite`** *(model active on live Render deployment)*:
+  - `LLM_INPUT_COST_PER_1M_USD=0.25` ($0.25 / 1M input tokens)
+  - `LLM_OUTPUT_COST_PER_1M_USD=1.50` ($1.50 / 1M output tokens, including thinking/reasoning tokens)
+  - `USD_TO_INR=85.0` *(example INR/USD conversion rate)*
+- **`gemini-2.5-flash`** *(`.env.example` starter `LLM_MODEL`)*:
+  - `LLM_INPUT_COST_PER_1M_USD=0.30`
+  - `LLM_OUTPUT_COST_PER_1M_USD=2.50`
+
+*(Note: Google AI Studio's free tier bills ₹0.00 under rate limits; the Analytics UI shows both **LLM list-price cost (₹)** and **Free tier billed (₹0.00)** side by side.)*
 
 ---
 
@@ -143,10 +161,30 @@ Exercises `/health`, `/chat`, `/` auth gate, English reattempt + duplicate `"yes
 
 ---
 
+## Reproducible Evaluation Harness (`scripts/eval_harness.py`)
+
+Runs offline (`LLM` disabled, mocked TMS) across the full 300-conversation sample dataset and the 45-conversation held-out fixture ([`tests/fixtures/heldout.jsonl`](tests/fixtures/heldout.jsonl)) side by side, comparing both **Action Accuracy** and **Action + Field Accuracy** (date offset, slot, street line1, landmark, pincode, rejected malformed pincode), or runs a seeded stratified live Gemini sample with `--use-live-llm --limit N`:
+
+```bash
+# Offline 300-row dataset + 45-row held-out comparison
+python -m scripts.eval_harness --dataset path/to/sample_conversations.jsonl
+
+# Seeded stratified live Gemini sample (requires LLM_API_KEY + pricing env vars)
+python -m scripts.eval_harness --dataset path/to/sample_conversations.jsonl --use-live-llm --limit 20 --seed 42
+```
+
+### Ops Metrics & Analytics Data Scope (`web_chat_only`)
+- `GET /api/ops/metrics`, `GET /api/ops/analytics`, and the Ops Queue exclude `channel == "eval"` conversations everywhere so `/api/eval/*` benchmark runs never pollute operational KPIs, unit economics, or `potential_rto_cost_avoided_inr`.
+- `deterministic_resolution_pct` = `(resolved web_chat conversations with zero LlmUsageEvent rows) / (resolved web_chat conversations) * 100`.
+- `cost_per_rescued_inr` reports **LLM list-price cost only** (excludes hosting and messaging; the `₹10` target is all-in), while **Free tier billed** is `₹0.00`.
+- `potential_rto_cost_avoided_inr` (`rescued * 175.0`, non-eval `web_chat` only) is explicitly labeled **unverified: counts write-backs, not confirmed deliveries**.
+
+---
+
 ## Known Limitations
 
 - **Single-worker constraint (`--workers 1`):** TMS `30 rpm` rate-limit windows and per-`(tenant, awb)` asyncio write locks live in process memory (`_LOOP_COORDINATORS` in `app/tms_client.py`), so horizontal multi-worker scaling without an external lock/rate store would split quota tracking.
 - **No production courier outcome proof:** Delivery completion rates (`31% → <24%` RTO target) can only be verified against live courier attempts, not the TMS sandbox.
 - **Render free tier & Neon cold starts:** Free-tier web services sleep after inactivity, so initial webhook or eval requests after idle periods incur cold-start latency.
 - **Single configured default tenant for poller/webhooks/chat:** Scheduled polling, webhooks, and public demo creation use the single `TMS_API_KEY` env var (whereas `/api/eval/*` accepts per-request `tms_api_key`).
-- **Offline tests & live Render/Neon verification:** Offline unit/API tests run with mocked TMS/Gemini transports and Docker image build/startup has been verified locally; live Render + Neon + Gemini end-to-end verification is scheduled for Step 6B.
+- **Offline tests vs live Render/Neon verification:** Unit and API tests run offline with mocked TMS/Gemini transports; live Render + Neon + Gemini `3.1-flash-lite` end-to-end verification is executed via `scripts/smoke_live.py` against `https://indiaaiopen.onrender.com`. Note that on the live Render deployment, `LLM_INPUT_COST_PER_1M_USD=0.25`, `LLM_OUTPUT_COST_PER_1M_USD=1.50`, and `USD_TO_INR=85.0` must be set in Render environment variables whenever `LLM_API_KEY` is configured.

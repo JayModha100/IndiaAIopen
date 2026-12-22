@@ -25,6 +25,8 @@ from app.state_store import (
     close_conversation,
     is_phone_opted_out,
     mark_shipment_address_corrected,
+    record_llm_failure,
+    record_llm_usage,
     record_phone_opt_out,
 )
 from app.tms_client import TMSClient, TMSClientError
@@ -180,7 +182,9 @@ _PURE_AFFIRMATIONS = frozenset(
     {
         "yes",
         "yes correct",
+        "yes confirmed",
         "yes please",
+        "yes cancel it",
         "correct",
         "ok",
         "okay",
@@ -208,6 +212,8 @@ _PURE_AFFIRMATIONS = frozenset(
         "ji haan",
         "haan ji",
         "haan theek hai",
+        "haan kar do",
+        "haan cancel karo",
         "ok hai",
         "kar do",
         "हाँ",
@@ -219,6 +225,7 @@ _PURE_AFFIRMATIONS = frozenset(
         "जी",
         "जी हाँ",
         "हाँ ठीक है",
+        "हाँ रद्द करें",
         "ஆம்",
         "ஆம் சரி",
         "சரி",
@@ -410,9 +417,14 @@ def _msg(lang: str, mapping: dict[str, str]) -> str:
     return mapping.get(lang, mapping["en"])
 
 
+def has_banned_promise(reply_text: str) -> bool:
+    """Return True if reply text violates the no-refund/discount/free-delivery guardrail."""
+    return bool(_FORBIDDEN_PROMISE_REPLY_RE.search(reply_text))
+
+
 def enforce_no_promise_reply(reply_text: str, lang: str) -> str:
     """Block any reply that promises a refund, discount, cashback, or free delivery."""
-    if not _FORBIDDEN_PROMISE_REPLY_RE.search(reply_text):
+    if not has_banned_promise(reply_text):
         return reply_text
     return _msg(
         lang,
@@ -1331,6 +1343,14 @@ async def handle_customer_message(
     if _is_no_promise_request(text):
         conversation.state = "awaiting_info"
         session.commit()
+        append_timeline_event(
+            session,
+            awb=shipment.awb,
+            event_type="no_promise_triggered",
+            summary="Blocked discount/refund/free-delivery promise request",
+            conversation_id=conversation.id,
+            metadata={"action": "no_promise"},
+        )
         return _save_agent_reply(
             session,
             conversation,
@@ -1601,7 +1621,9 @@ async def handle_customer_message(
             ),
         )
 
-    if llm_client is not None:
+    if llm_client is not None and getattr(
+        llm_client, "is_configured", bool(getattr(llm_client, "_api_key", True))
+    ):
         all_msgs = (
             session.query(Message)
             .filter(Message.conversation_id == conversation.id)
@@ -1613,6 +1635,7 @@ async def handle_customer_message(
             for m in all_msgs[:-1]
             if is_safe_for_llm(m.redacted_text, conv_ctx)
         ]
+        safe_input = is_safe_for_llm(customer_msg.redacted_text, conv_ctx)
         llm_res = await llm_client.classify_and_extract(
             redacted_text=customer_msg.redacted_text,
             history=safe_history,
@@ -1623,12 +1646,31 @@ async def handle_customer_message(
             language=detected_lang,
             conversation_context=conv_ctx,
         )
+        tenant_fp = conversation.tenant_fingerprint or shipment.tenant_fingerprint
+        model_name = str(getattr(llm_client, "model", "") or "")
         if llm_res is not None:
+            prompt_tokens = int(getattr(llm_res, "prompt_tokens", 0) or 0)
+            completion_tokens = int(getattr(llm_res, "completion_tokens", 0) or 0)
+            total_tokens = int(getattr(llm_res, "total_tokens", 0) or 0)
+            cost_inr = float(getattr(llm_res, "cost_inr", 0.0) or 0.0)
+            used_model = str(getattr(llm_res, "model", "") or model_name)
+            record_llm_usage(
+                session,
+                conversation_id=conversation.id,
+                awb=shipment.awb,
+                model=used_model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                cost_inr=cost_inr,
+                tenant_fingerprint=tenant_fp,
+            )
             logger.info(
-                "llm_used awb=%s intent=%s lang=%s",
+                "llm_used awb=%s intent=%s lang=%s tokens=%s",
                 shipment.awb,
                 llm_res.intent,
                 detected_lang,
+                total_tokens,
             )
             append_timeline_event(
                 session,
@@ -1640,12 +1682,42 @@ async def handle_customer_message(
                     "llm_used": True,
                     "intent": llm_res.intent,
                     "language": detected_lang,
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": total_tokens,
+                    "cost_inr": cost_inr,
                 },
             )
+        elif safe_input:
+            record_llm_failure(
+                session,
+                conversation_id=conversation.id,
+                awb=shipment.awb,
+                model=model_name,
+                error_type="llm_unavailable",
+                tenant_fingerprint=tenant_fp,
+            )
+            append_timeline_event(
+                session,
+                awb=shipment.awb,
+                event_type="llm_failed",
+                summary="Gemini fallback failed or timed out; used deterministic redirect",
+                conversation_id=conversation.id,
+                metadata={"llm_used": False, "llm_failed": True},
+            )
+        if llm_res is not None:
             reply_lang = detected_lang
             if llm_res.intent == "no_promise":
                 conversation.state = "awaiting_info"
                 session.commit()
+                append_timeline_event(
+                    session,
+                    awb=shipment.awb,
+                    event_type="no_promise_triggered",
+                    summary="Blocked discount/refund/free-delivery promise request (LLM intent)",
+                    conversation_id=conversation.id,
+                    metadata={"action": "no_promise"},
+                )
                 return _save_agent_reply(
                     session,
                     conversation,

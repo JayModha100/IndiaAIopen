@@ -59,6 +59,9 @@
     <!-- Main Workspace -->
     <main class="flex-1 min-w-0 p-4 sm:p-5 space-y-4">
       <!-- KPI Strip -->
+      <div class="flex items-center justify-between text-[11px] text-slate-500 -mb-2">
+        <span>Operational KPIs &mdash; Scope: <strong class="text-slate-700">web_chat</strong> channel only (eval hook conversations excluded)</span>
+      </div>
       <section class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-3">
         <div class="bg-white rounded-lg p-3 border border-slate-200 shadow-sm">
           <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Contacted</div>
@@ -234,44 +237,102 @@
         </div>
       </section>
 
-      <!-- VIEW 2: Live Analytics (Real DB Breakdowns Only) -->
-      <section id="view-analytics" class="hidden grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div class="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden">
-          <div class="px-4 py-3 border-b border-slate-200 bg-slate-50">
-            <h2 class="text-sm font-semibold text-slate-800">Breakdown by NDR Reason Code</h2>
+      <!-- VIEW 2: Live Analytics (G1 Cost, Funnel & Breakdowns) -->
+      <section id="view-analytics" class="hidden space-y-4">
+        <div class="bg-indigo-50 border border-indigo-200 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-indigo-900">
+          <div>
+            <span class="font-semibold">Data Scope:</span>
+            <span id="analytics-data-scope">web_chat channel only (eval conversations excluded everywhere)</span>
           </div>
-          <div class="overflow-x-auto">
-            <table class="w-full text-left text-xs border-collapse">
-              <thead class="bg-slate-50 text-slate-500 uppercase text-[11px]">
-                <tr>
-                  <th class="px-4 py-2">Reason Code</th>
-                  <th class="px-4 py-2">Total</th>
-                  <th class="px-4 py-2">Rescued</th>
-                  <th class="px-4 py-2">RTO</th>
-                  <th class="px-4 py-2">Opted Out</th>
-                </tr>
-              </thead>
-              <tbody id="analytics-reason-body" class="divide-y divide-slate-200"></tbody>
-            </table>
+          <span class="text-[11px] text-indigo-700">SQL-aggregated • Free tier billed: ₹0.00 • List-price INR shown alongside</span>
+        </div>
+
+        <!-- Unit Economics KPI Strip -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3">
+          <div class="bg-white rounded-lg p-3.5 border border-slate-200 shadow-sm">
+            <div class="flex items-center justify-between gap-2">
+              <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Cost / Rescued (List)</div>
+              <span id="ue-target-badge" class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">&le; ₹10 Target</span>
+            </div>
+            <div id="ue-cost-per-rescued" class="text-xl font-bold mt-1 text-slate-900">₹0.0000</div>
+            <div id="ue-cost-per-rescued-sub" class="text-[11px] text-slate-500 mt-1">Free tier billed: ₹0.00 • LLM only; excludes hosting and messaging (₹10 target is all-in)</div>
+          </div>
+
+          <div class="bg-white rounded-lg p-3.5 border border-slate-200 shadow-sm">
+            <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">LLM List-Price Cost (₹)</div>
+            <div id="ue-total-cost" class="text-xl font-bold mt-1 text-slate-900">₹0.0000</div>
+            <div id="ue-total-cost-sub" class="text-[11px] text-slate-500 mt-1">Free tier billed: ₹0.00 • 0 calls</div>
+          </div>
+
+          <div class="bg-white rounded-lg p-3.5 border border-slate-200 shadow-sm">
+            <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Gemini Tokens &amp; Failures</div>
+            <div id="ue-tokens" class="text-xl font-bold mt-1 text-slate-900">0</div>
+            <div id="ue-tokens-sub" class="text-[11px] text-slate-500 mt-1">0 in / 0 out (candidates+thoughts) • 0 llm_failures</div>
+          </div>
+
+          <div class="bg-white rounded-lg p-3.5 border border-slate-200 shadow-sm">
+            <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Fast-Path Resolution %</div>
+            <div id="ue-deterministic-pct" class="text-xl font-bold mt-1 text-indigo-700">0.0%</div>
+            <div id="ue-deterministic-sub" class="text-[11px] text-slate-500 mt-1">Resolved w/ 0 LlmUsageEvent rows / resolved (0 / 0)</div>
+          </div>
+
+          <div class="bg-white rounded-lg p-3.5 border border-slate-200 shadow-sm">
+            <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Potential RTO Cost Avoided</div>
+            <div id="ue-rto-avoided" class="text-xl font-bold mt-1 text-emerald-700">₹0.00</div>
+            <div id="ue-rto-avoided-sub" class="text-[11px] text-slate-500 mt-1">unverified: counts write-backs, not confirmed deliveries (non-eval ₹175 midpoint)</div>
           </div>
         </div>
 
-        <div class="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden">
-          <div class="px-4 py-3 border-b border-slate-200 bg-slate-50">
-            <h2 class="text-sm font-semibold text-slate-800">Breakdown by Conversation Language</h2>
+        <!-- Recovery Funnel Strip -->
+        <div class="bg-white rounded-lg border border-slate-200 shadow-sm p-4">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <h2 class="text-sm font-semibold text-slate-800">Recovery Funnel (web_chat scope only)</h2>
+            <span id="funnel-summary-note" class="text-[11px] text-slate-500"></span>
           </div>
-          <div class="overflow-x-auto">
-            <table class="w-full text-left text-xs border-collapse">
-              <thead class="bg-slate-50 text-slate-500 uppercase text-[11px]">
-                <tr>
-                  <th class="px-4 py-2">Language</th>
-                  <th class="px-4 py-2">Conversations</th>
-                  <th class="px-4 py-2">Rescued</th>
-                  <th class="px-4 py-2">Human Takeover</th>
-                </tr>
-              </thead>
-              <tbody id="analytics-lang-body" class="divide-y divide-slate-200"></tbody>
-            </table>
+          <div id="analytics-funnel-strip" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5 text-xs"></div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div class="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-4 py-3 border-b border-slate-200 bg-slate-50">
+              <h2 class="text-sm font-semibold text-slate-800">Breakdown by NDR Reason Code</h2>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs border-collapse">
+                <thead class="bg-slate-50 text-slate-500 uppercase text-[11px]">
+                  <tr>
+                    <th class="px-3 py-2">Reason Code</th>
+                    <th class="px-3 py-2">Total</th>
+                    <th class="px-3 py-2">Contacted</th>
+                    <th class="px-3 py-2">Rescued</th>
+                    <th class="px-3 py-2">Rescued %</th>
+                    <th class="px-3 py-2">RTO</th>
+                    <th class="px-3 py-2">Escalated</th>
+                  </tr>
+                </thead>
+                <tbody id="analytics-reason-body" class="divide-y divide-slate-200"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden">
+            <div class="px-4 py-3 border-b border-slate-200 bg-slate-50">
+              <h2 class="text-sm font-semibold text-slate-800">Breakdown by Conversation Language</h2>
+            </div>
+            <div class="overflow-x-auto">
+              <table class="w-full text-left text-xs border-collapse">
+                <thead class="bg-slate-50 text-slate-500 uppercase text-[11px]">
+                  <tr>
+                    <th class="px-3 py-2">Language</th>
+                    <th class="px-3 py-2">Conversations</th>
+                    <th class="px-3 py-2">Rescued</th>
+                    <th class="px-3 py-2">Rescued %</th>
+                    <th class="px-3 py-2">Human Takeover</th>
+                  </tr>
+                </thead>
+                <tbody id="analytics-lang-body" class="divide-y divide-slate-200"></tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>

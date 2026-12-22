@@ -153,7 +153,14 @@ def _get_tms_client() -> TMSClient:
 def _get_llm_client() -> GeminiLLMClient | None:
     if hasattr(app.state, "llm_client"):
         return app.state.llm_client
-    client = GeminiLLMClient()
+    rs = getattr(app.state, "settings_override", None) or config_module.settings
+    client = GeminiLLMClient(
+        api_key=rs.llm_api_key,
+        model=rs.llm_model,
+        input_cost_per_1m_usd=rs.llm_input_cost_per_1m_usd,
+        output_cost_per_1m_usd=rs.llm_output_cost_per_1m_usd,
+        usd_to_inr=rs.usd_to_inr,
+    )
     app.state.llm_client = client
     return client
 
