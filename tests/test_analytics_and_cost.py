@@ -972,3 +972,115 @@ def test_mixed_channel_same_awb_isolation_in_metrics_and_analytics(
             if hasattr(app.state, attr):
                 delattr(app.state, attr)
         eng.dispose()
+
+
+def test_mixed_channel_successive_reattempt_rto_histories_count_only_latest_outcome(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "OK"})
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    monday_ist = datetime(2026, 12, 21, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    # Case 1: reattempt -> RTO on same AWB with eval conv present
+    db1 = f"sqlite:///{tmp_path / 'hist_re_to_rto.db'}"
+    eng1 = create_db_engine(db1)
+    init_db(eng1)
+    SF1 = create_session_factory(eng1)
+
+    # Case 2: RTO -> reattempt on same AWB with eval conv present
+    db2 = f"sqlite:///{tmp_path / 'hist_rto_to_re.db'}"
+    eng2 = create_db_engine(db2)
+    init_db(eng2)
+    SF2 = create_session_factory(eng2)
+
+    async def run_case(sf, steps: list[str], eval_writes_rescued: bool) -> dict:
+        tms = TMSClient(
+            api_key="hist-tenant",
+            session_factory=sf,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=no_sleep,
+            jitter_fn=lambda _: 0.0,
+        )
+        async with tms:
+            with sf() as s:
+                upsert_shipment_from_ndr(
+                    s,
+                    _sample_ndr("HISTAWB01", reason_code="CUSTOMER_NOT_REACHABLE", language="en", phone="9300000001"),
+                    tenant_api_key="hist-tenant",
+                )
+                c_web = create_conversation(s, "HISTAWB01", channel="web_chat", language="en")
+                add_message(s, c_web.id, "agent", "Opener")
+                for turn in steps:
+                    await handle_customer_message(
+                        s, tms, None, c_web.id, turn, now_ist=monday_ist
+                    )
+
+                # Separate eval conversation on the same AWB
+                c_eval = create_conversation(
+                    s, "HISTAWB01", channel="eval", language="en", eval_tms_api_key="hist-tenant"
+                )
+                add_message(s, c_eval.id, "agent", "Eval opener")
+                close_conversation(
+                    s,
+                    c_eval.id,
+                    "resolved",
+                    shipment_status="rescued" if eval_writes_rescued else "rto_confirmed",
+                    outcome_action="reattempt" if eval_writes_rescued else "rto",
+                )
+                append_timeline_event(
+                    s,
+                    awb="HISTAWB01",
+                    event_type="tms_writeback_succeeded",
+                    summary="Eval writeback",
+                    conversation_id=c_eval.id,
+                    metadata={"action": "reattempt" if eval_writes_rescued else "rto"},
+                )
+                return get_ops_analytics(s)
+
+    try:
+        # Case 1: reattempt -> RTO (even if eval later marks shipment rescued, latest web_chat is RTO)
+        ana1 = asyncio.run(
+            run_case(
+                SF1,
+                ["tomorrow morning", "Yes", "I never ordered this, cancel it", "Yes"],
+                eval_writes_rescued=True,
+            )
+        )
+        m1 = ana1["metrics"]
+        assert m1["total_shipments"] == 1
+        assert m1["resolved"] <= m1["total_shipments"]
+        assert m1["resolved"] == 1
+        assert m1["rescued"] == 0
+        assert m1["rto_confirmed"] == 1
+        assert ana1["unit_economics"]["potential_rto_cost_avoided_inr"] == 0.0
+        r1 = {r["reason_code"]: r for r in ana1["by_reason"]}["CUSTOMER_NOT_REACHABLE"]
+        assert r1["rescued"] == 0 and r1["rto_confirmed"] == 1
+        l1 = {l["language"]: l for l in ana1["by_language"]}["en"]
+        assert l1["rescued"] == 0
+
+        # Case 2: RTO -> reattempt (even if eval later marks shipment rto_confirmed, latest web_chat is rescued)
+        ana2 = asyncio.run(
+            run_case(
+                SF2,
+                ["Cancel it", "Yes", "Deliver day after tomorrow evening", "Yes"],
+                eval_writes_rescued=False,
+            )
+        )
+        m2 = ana2["metrics"]
+        assert m2["total_shipments"] == 1
+        assert m2["resolved"] <= m2["total_shipments"]
+        assert m2["resolved"] == 1
+        assert m2["rescued"] == 1
+        assert m2["rto_confirmed"] == 0
+        assert ana2["unit_economics"]["potential_rto_cost_avoided_inr"] == 175.0
+        r2 = {r["reason_code"]: r for r in ana2["by_reason"]}["CUSTOMER_NOT_REACHABLE"]
+        assert r2["rescued"] == 1 and r2["rto_confirmed"] == 0
+        l2 = {l["language"]: l for l in ana2["by_language"]}["en"]
+        assert l2["rescued"] == 1
+    finally:
+        eng1.dispose()
+        eng2.dispose()

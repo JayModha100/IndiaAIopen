@@ -626,30 +626,38 @@ def _eligible_ops_conversation_filters(
 
 
 def _web_conv_outcome_predicates(conv_model=Conversation) -> dict[str, Any]:
-    """SQL predicates attributing resolved/terminal outcomes strictly to web_chat conversations."""
-    has_writeback = exists().where(
-        TimelineEvent.conversation_id == conv_model.id,
-        TimelineEvent.event_type == "tms_writeback_succeeded",
+    """SQL predicates attributing mutually exclusive outcomes from the latest write-back."""
+    wb_event = aliased(TimelineEvent)
+    latest_wb_id = (
+        select(func.max(wb_event.id))
+        .where(
+            wb_event.conversation_id == conv_model.id,
+            wb_event.event_type == "tms_writeback_succeeded",
+        )
+        .correlate(conv_model)
+        .scalar_subquery()
     )
-    meta_text = func.coalesce(TimelineEvent.metadata_json, "")
+    has_writeback = latest_wb_id.is_not(None)
+    latest_wb_check = aliased(TimelineEvent)
+    meta_text = func.coalesce(latest_wb_check.metadata_json, "")
     is_rto_meta = or_(
         meta_text.contains('"action":"rto"'),
         meta_text.contains('"action": "rto"'),
         meta_text.contains("rto_marked"),
     )
     has_rescued_writeback = exists().where(
-        TimelineEvent.conversation_id == conv_model.id,
-        TimelineEvent.event_type == "tms_writeback_succeeded",
+        latest_wb_check.id == latest_wb_id,
         ~is_rto_meta,
     )
     has_rto_writeback = exists().where(
-        TimelineEvent.conversation_id == conv_model.id,
-        TimelineEvent.event_type == "tms_writeback_succeeded",
+        latest_wb_check.id == latest_wb_id,
         is_rto_meta,
     )
+    not_opted_out = and_(conv_model.state != "opted_out", conv_model.opted_out.is_(False))
     return {
         "rescued": and_(
             conv_model.channel == "web_chat",
+            not_opted_out,
             conv_model.state == "resolved",
             or_(
                 has_rescued_writeback,
@@ -658,6 +666,7 @@ def _web_conv_outcome_predicates(conv_model=Conversation) -> dict[str, Any]:
         ),
         "rto_confirmed": and_(
             conv_model.channel == "web_chat",
+            not_opted_out,
             conv_model.state == "resolved",
             or_(
                 has_rto_writeback,
@@ -670,25 +679,44 @@ def _web_conv_outcome_predicates(conv_model=Conversation) -> dict[str, Any]:
         ),
         "escalated_ops": and_(
             conv_model.channel == "web_chat",
+            not_opted_out,
             conv_model.state == "escalated_ops",
         ),
         "closed_abusive": and_(
             conv_model.channel == "web_chat",
+            not_opted_out,
             conv_model.state == "closed_abusive",
         ),
     }
 
 
 def _shipment_outcome_predicates() -> dict[str, Any]:
-    """Attribute shipment status counts cleanly across pure web_chat and mixed-channel AWBs.
+    """Attribute mutually exclusive shipment outcomes to the latest web_chat conversation.
 
     If an AWB has no eval conversation, Shipment.status is authoritative.
     If an AWB has both web_chat and eval conversations, attribute outcomes strictly
-    from the web_chat conversation's own state/timeline so eval writes never leak.
+    from the latest web_chat conversation's state and latest write-back event.
     """
+    eval_conv = aliased(Conversation)
     has_non_web_chat = exists().where(
-        Conversation.awb == Shipment.awb,
-        Conversation.channel != "web_chat",
+        eval_conv.awb == Shipment.awb,
+        eval_conv.channel != "web_chat",
+    )
+    inner_web = aliased(Conversation)
+    latest_web_conv_id = (
+        select(inner_web.id)
+        .where(
+            inner_web.awb == Shipment.awb,
+            inner_web.channel == "web_chat",
+        )
+        .order_by(
+            inner_web.started_at.desc(),
+            inner_web.updated_at.desc(),
+            inner_web.id.desc(),
+        )
+        .limit(1)
+        .correlate(Shipment)
+        .scalar_subquery()
     )
     web_conv = aliased(Conversation)
     conv_preds = _web_conv_outcome_predicates(web_conv)
@@ -697,7 +725,7 @@ def _shipment_outcome_predicates() -> dict[str, Any]:
             and_(~has_non_web_chat, Shipment.status == key),
             and_(
                 has_non_web_chat,
-                exists().where(web_conv.awb == Shipment.awb, conv_pred),
+                exists().where(web_conv.id == latest_web_conv_id, conv_pred),
             ),
         )
         for key, conv_pred in conv_preds.items()
