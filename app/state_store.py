@@ -958,10 +958,10 @@ def get_ops_breakdowns(
         ).group_by(reason_subq.c.reason_code)
     ).all()
 
-    contacted_reason_rows = session.execute(
+    contacted_reason_subq = (
         select(
-            func.coalesce(Shipment.reason_code, "UNKNOWN"),
-            func.count(func.distinct(Shipment.awb)),
+            Shipment.awb.label("awb"),
+            func.coalesce(Shipment.reason_code, "UNKNOWN").label("reason_code"),
         )
         .select_from(Shipment)
         .where(
@@ -973,7 +973,13 @@ def get_ops_breakdowns(
                 Message.sender == "agent",
             ),
         )
-        .group_by(func.coalesce(Shipment.reason_code, "UNKNOWN"))
+        .subquery()
+    )
+    contacted_reason_rows = session.execute(
+        select(
+            contacted_reason_subq.c.reason_code,
+            func.count(func.distinct(contacted_reason_subq.c.awb)),
+        ).group_by(contacted_reason_subq.c.reason_code)
     ).all()
     contacted_by_reason = {str(r[0]): int(r[1] or 0) for r in contacted_reason_rows}
 
