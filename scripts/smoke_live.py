@@ -452,8 +452,14 @@ def run_smoke_suite(
                     and ev["metadata"].get("llm_used") is True
                 ]
                 llm_marker_found = len(llm_events) >= 1
+                meta0 = (llm_events[0].get("metadata") or {}) if llm_events else {}
+                tok_part = (
+                    f" tokens={meta0.get('total_tokens')} cost_inr={meta0.get('cost_inr')}"
+                    if "total_tokens" in meta0
+                    else ""
+                )
                 timeline_detail = (
-                    f"llm_used_events={len(llm_events)} reply_len={len(msgs1[0]['text']) if msgs1 else 0}"
+                    f"llm_used_events={len(llm_events)} reply_len={len(msgs1[0]['text']) if msgs1 else 0}{tok_part}"
                 )
 
             ok3 = bool(msgs1) and llm_marker_found

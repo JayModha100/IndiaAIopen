@@ -933,25 +933,29 @@ def get_ops_breakdowns(
     out_preds = _shipment_outcome_predicates()
     web_conv_preds = _web_conv_outcome_predicates(Conversation)
 
-    reason_rows = session.execute(
+    # Precompute per-shipment flags in a derived subquery before GROUP BY so PostgreSQL
+    # never sees ungrouped columns inside correlated subqueries within SUM(CASE ...).
+    reason_subq = (
         select(
-            func.coalesce(Shipment.reason_code, "UNKNOWN"),
-            func.count(Shipment.awb),
-            func.coalesce(
-                func.sum(case((out_preds["rescued"], 1), else_=0)), 0
-            ),
-            func.coalesce(
-                func.sum(case((out_preds["rto_confirmed"], 1), else_=0)), 0
-            ),
-            func.coalesce(
-                func.sum(case((out_preds["opted_out"], 1), else_=0)), 0
-            ),
-            func.coalesce(
-                func.sum(case((out_preds["escalated_ops"], 1), else_=0)), 0
-            ),
+            Shipment.awb.label("awb"),
+            func.coalesce(Shipment.reason_code, "UNKNOWN").label("reason_code"),
+            case((out_preds["rescued"], 1), else_=0).label("rescued"),
+            case((out_preds["rto_confirmed"], 1), else_=0).label("rto_confirmed"),
+            case((out_preds["opted_out"], 1), else_=0).label("opted_out"),
+            case((out_preds["escalated_ops"], 1), else_=0).label("escalated_ops"),
         )
         .where(*ship_filters)
-        .group_by(func.coalesce(Shipment.reason_code, "UNKNOWN"))
+        .subquery()
+    )
+    reason_rows = session.execute(
+        select(
+            reason_subq.c.reason_code,
+            func.count(reason_subq.c.awb),
+            func.coalesce(func.sum(reason_subq.c.rescued), 0),
+            func.coalesce(func.sum(reason_subq.c.rto_confirmed), 0),
+            func.coalesce(func.sum(reason_subq.c.opted_out), 0),
+            func.coalesce(func.sum(reason_subq.c.escalated_ops), 0),
+        ).group_by(reason_subq.c.reason_code)
     ).all()
 
     contacted_reason_rows = session.execute(
@@ -1005,21 +1009,25 @@ def get_ops_breakdowns(
             "open_or_active": max(0, tot - (res + rto + opt)),
         }
 
-    lang_rows = session.execute(
+    lang_subq = (
         select(
-            func.coalesce(Conversation.language, "en"),
-            func.count(Conversation.id),
-            func.coalesce(
-                func.sum(case((web_conv_preds["rescued"], 1), else_=0)), 0
-            ),
-            func.coalesce(
-                func.sum(case((Conversation.human_takeover.is_(True), 1), else_=0)), 0
-            ),
+            Conversation.id.label("conv_id"),
+            func.coalesce(Conversation.language, "en").label("language"),
+            case((web_conv_preds["rescued"], 1), else_=0).label("rescued"),
+            case((Conversation.human_takeover.is_(True), 1), else_=0).label("human_takeover"),
         )
         .select_from(Conversation)
         .join(Shipment, Conversation.awb == Shipment.awb)
         .where(*conv_filters)
-        .group_by(func.coalesce(Conversation.language, "en"))
+        .subquery()
+    )
+    lang_rows = session.execute(
+        select(
+            lang_subq.c.language,
+            func.count(lang_subq.c.conv_id),
+            func.coalesce(func.sum(lang_subq.c.rescued), 0),
+            func.coalesce(func.sum(lang_subq.c.human_takeover), 0),
+        ).group_by(lang_subq.c.language)
     ).all()
 
     by_language: list[dict[str, Any]] = []
