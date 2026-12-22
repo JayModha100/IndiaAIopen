@@ -46,8 +46,23 @@ class EvalMessageCreateRequest(BaseModel):
     text: str
 
 
+def _run_sweep_sync(
+    session_factory,
+    runtime_settings: config_module.Settings,
+) -> None:
+    """Run synchronous reminder sweep outside the event loop."""
+    with session_factory() as session:
+        sweep_no_reply_reminders(
+            session,
+            reminder_after_minutes=runtime_settings.reminder_after_minutes,
+            escalate_after_minutes=runtime_settings.escalate_after_minutes,
+            tenant_api_key=runtime_settings.tms_api_key,
+        )
+
+
 async def _poller_loop(fastapi_app: FastAPI) -> None:
     """Periodic background LOW-priority NDR poll + reminder/escalation sweep."""
+    await asyncio.sleep(10)
     while True:
         runtime_settings = (
             getattr(fastapi_app.state, "settings_override", None)
@@ -73,13 +88,7 @@ async def _poller_loop(fastapi_app: FastAPI) -> None:
                 max_pages=None,
                 max_new_conversations=runtime_settings.max_new_conversations_per_poll,
             )
-            with session_factory() as session:
-                sweep_no_reply_reminders(
-                    session,
-                    reminder_after_minutes=runtime_settings.reminder_after_minutes,
-                    escalate_after_minutes=runtime_settings.escalate_after_minutes,
-                    tenant_api_key=runtime_settings.tms_api_key,
-                )
+            await asyncio.to_thread(_run_sweep_sync, session_factory, runtime_settings)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

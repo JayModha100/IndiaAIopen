@@ -1,5 +1,6 @@
 """Background LOW-priority NDR poller and no-reply reminder/escalation sweep."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -88,6 +89,24 @@ async def poll_open_ndrs(
     )
 
     fetched = len(records)
+    return await asyncio.to_thread(
+        _ingest_polled_ndrs_sync,
+        session_factory,
+        records,
+        effective_key,
+        conversation_cap,
+        fetched,
+    )
+
+
+def _ingest_polled_ndrs_sync(
+    session_factory: sessionmaker[Session],
+    records: list[dict],
+    effective_key: str,
+    conversation_cap: int,
+    fetched: int,
+) -> dict[str, int]:
+    """Run synchronous DB ingestion and opener creation outside the event loop."""
     ingested = 0
     conversations_started = 0
 

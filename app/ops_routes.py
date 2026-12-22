@@ -764,6 +764,19 @@ def post_ops_reminder(
         }
 
 
+def _sweep_reminders_sync(
+    session_factory: Any,
+    runtime_settings: config_module.Settings,
+) -> dict[str, int]:
+    with session_factory() as session:
+        return sweep_no_reply_reminders(
+            session,
+            reminder_after_minutes=runtime_settings.reminder_after_minutes,
+            escalate_after_minutes=runtime_settings.escalate_after_minutes,
+            tenant_api_key=runtime_settings.tms_api_key,
+        )
+
+
 async def _run_background_poll(
     fastapi_app: Any,
     *,
@@ -781,13 +794,11 @@ async def _run_background_poll(
             max_pages=max_pages,
             max_new_conversations=runtime_settings.max_new_conversations_per_poll,
         )
-        with session_factory() as session:
-            reminder_stats = sweep_no_reply_reminders(
-                session,
-                reminder_after_minutes=runtime_settings.reminder_after_minutes,
-                escalate_after_minutes=runtime_settings.escalate_after_minutes,
-                tenant_api_key=runtime_settings.tms_api_key,
-            )
+        reminder_stats = await asyncio.to_thread(
+            _sweep_reminders_sync,
+            session_factory,
+            runtime_settings,
+        )
         fastapi_app.state.ops_poll_state = {
             "status": "completed",
             "run_id": run_id,
