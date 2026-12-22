@@ -209,6 +209,10 @@ def sanitize_timeline(event_type: str, metadata: Mapping[str, Any] | None) -> tu
     for key, val in metadata.items():
         if key in _ENUMS and isinstance(val, str) and val in _ENUMS[key]:
             safe[key] = val
+        elif (key == "operator_id" and event_type in {"human_takeover_enabled", "human_takeover_released"}
+              and isinstance(val, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,127}", val)
+              and not re.search(r"\d{6}", val)):
+            safe[key] = val
         elif key in {"enabled", "llm_used", "llm_failed", "serviceable"} and type(val) is bool:
             safe[key] = val
         elif key in {"attempt_no", "prompt_tokens", "completion_tokens", "total_tokens",

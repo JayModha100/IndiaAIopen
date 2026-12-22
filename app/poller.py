@@ -4,6 +4,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+from weakref import WeakValueDictionary
 
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -64,6 +65,9 @@ def _customer_replied_after_reminder(
     return False
 
 
+_poll_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
 async def poll_open_ndrs(
     session_factory: sessionmaker[Session],
     tms_client: TMSClient,
@@ -72,32 +76,40 @@ async def poll_open_ndrs(
     max_new_conversations: int | None = None,
 ) -> dict[str, int]:
     """Poll open NDRs across all pages (LOW priority) and start capped outreach."""
-    records = await tms_client.list_ndr_pages(
-        status="open",
-        per_page=50,
-        max_pages=max_pages,
-        api_key=api_key,
-    )
     effective_key = (
         api_key
         if api_key is not None
         else (getattr(tms_client, "_default_api_key", "") or config_module.settings.tms_api_key)
     )
-    conversation_cap = (
-        config_module.settings.max_new_conversations_per_poll
-        if max_new_conversations is None
-        else max(0, int(max_new_conversations))
-    )
+    tenant = compute_api_key_fingerprint(effective_key)
+    async with _poll_locks.setdefault(tenant, asyncio.Lock()):
+        records = await tms_client.list_ndr_pages(
+            status="open",
+            per_page=50,
+            max_pages=max_pages,
+            api_key=api_key,
+        )
+        conversation_cap = (
+            config_module.settings.max_new_conversations_per_poll
+            if max_new_conversations is None
+            else max(0, int(max_new_conversations))
+        )
 
-    fetched = len(records)
-    return await asyncio.to_thread(
-        _ingest_polled_ndrs_sync,
-        session_factory,
-        records,
-        effective_key,
-        conversation_cap,
-        fetched,
-    )
+        fetched = len(records)
+        ingestion = asyncio.create_task(asyncio.to_thread(
+            _ingest_polled_ndrs_sync,
+            session_factory,
+            records,
+            effective_key,
+            conversation_cap,
+            fetched,
+        ))
+        try:
+            return await asyncio.shield(ingestion)
+        except asyncio.CancelledError:
+            # A worker thread keeps running after task cancellation.
+            await ingestion
+            raise
 
 
 def _ingest_polled_ndrs_sync(
@@ -152,6 +164,7 @@ def _ingest_polled_ndrs_sync(
                 session.query(Conversation)
                 .filter(
                     Conversation.awb == shipment.awb,
+                    Conversation.attempt_no == shipment.attempt_no,
                     Conversation.channel == "web_chat",
                     Conversation.state.notin_(list(CLOSED_CONVERSATION_STATES)),
                 )
@@ -229,7 +242,8 @@ def sweep_no_reply_reminders(
 
     for conv in candidates:
         shipment = session.get(Shipment, conv.awb)
-        if shipment is None or shipment.status == "opted_out":
+        if (shipment is None or shipment.status == "opted_out"
+                or conv.attempt_no != shipment.attempt_no or conv.owner_type != "bot"):
             continue
 
         tenant_fp = conv.tenant_fingerprint or shipment.tenant_fingerprint

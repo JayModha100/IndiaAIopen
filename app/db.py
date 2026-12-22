@@ -50,6 +50,11 @@ def init_db(target_engine: Engine | None = None) -> None:
 def _column_matches(column, reflected, dialect) -> bool:
     expected = column.type.compile(dialect=dialect)
     actual = reflected["type"].compile(dialect=dialect)
+    if column.server_default is not None:
+        expected_default = str(column.server_default.arg)
+        default = (reflected["default"] or "").split("::", 1)[0].strip("()'")
+        return (expected == actual and column.nullable == reflected["nullable"]
+                and expected_default == default)
     if dialect.name == "postgresql":
         # PostgreSQL stores unqualified FLOAT as a double, and SERIAL as an
         # integer backed by a sequence. REAL and non-generated IDs still differ.
@@ -65,8 +70,8 @@ def _column_matches(column, reflected, dialect) -> bool:
     return expected == actual and column.nullable == reflected["nullable"]
 
 
-def verify_schema_matches_metadata(engine: Engine | Connection) -> dict:
-    """Read-only baseline preflight. Inspect the intended target before stamping.
+def verify_schema_matches_metadata(engine: Engine | Connection, *, baseline: bool = False) -> dict:
+    """Read-only schema preflight. Use baseline=True for a legacy 0001 stamp. Inspect the intended target before stamping.
 
     A mismatch requires operator review. The Alembic version table is bookkeeping
     and is ignored on both legacy and versioned databases.
@@ -76,10 +81,12 @@ def verify_schema_matches_metadata(engine: Engine | Connection) -> dict:
 
     if isinstance(engine, Engine):
         with engine.connect() as connection:
-            return verify_schema_matches_metadata(connection)
+            return verify_schema_matches_metadata(connection, baseline=baseline)
 
     inspector = inspect(engine)
-    tables = Base.metadata.tables
+    tables = dict(Base.metadata.tables)
+    if baseline:
+        tables.pop("delivery_attempts")
     actual = set(inspector.get_table_names()) - {"alembic_version"}
     missing_columns, extra_columns, changed_columns = {}, {}, {}
     index_mismatches, constraint_mismatches = {}, {}
@@ -87,6 +94,8 @@ def verify_schema_matches_metadata(engine: Engine | Connection) -> dict:
         table = tables[name]
         columns = {col["name"]: col for col in inspector.get_columns(name)}
         expected = set(table.c.keys())
+        if baseline and name == "conversations":
+            expected -= {"attempt_no", "owner_type", "owner_id", "version"}
         if missing := sorted(expected - columns.keys()):
             missing_columns[name] = missing
         if extra := sorted(columns.keys() - expected):

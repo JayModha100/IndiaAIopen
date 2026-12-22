@@ -13,6 +13,7 @@ from app.access_policy import encrypt_eval_credential
 from app.ledger import WritebackEntry, compute_api_key_fingerprint
 from app.models import (
     Conversation,
+    DeliveryAttempt,
     LlmFailureEvent,
     LlmUsageEvent,
     Message,
@@ -187,6 +188,26 @@ def append_timeline_event(
     return event
 
 
+def active_attempt(session: Session, shipment: Shipment) -> DeliveryAttempt:
+    """Get or stage the current attempt without committing the caller's transaction."""
+    attempt = session.query(DeliveryAttempt).filter_by(
+        tenant_key_hash=shipment.tenant_fingerprint, awb=shipment.awb,
+        attempt_no=shipment.attempt_no,
+    ).one_or_none()
+    if attempt is None:
+        attempt = DeliveryAttempt(
+            tenant_key_hash=shipment.tenant_fingerprint, awb=shipment.awb,
+            attempt_no=shipment.attempt_no, status=shipment.status,
+            outcome_action=shipment.outcome_action,
+        )
+        session.add(attempt)
+    attempt.ndr_id = shipment.ndr_id
+    attempt.reason_code = shipment.reason_code
+    attempt.courier_remark = shipment.courier_remark
+    attempt.attempted_at = shipment.attempted_at
+    return attempt
+
+
 def upsert_shipment_from_ndr(
     session: Session,
     ndr_payload: dict[str, Any],
@@ -194,8 +215,8 @@ def upsert_shipment_from_ndr(
 ) -> Shipment:
     """Idempotently insert or update a shipment from TMS NDR JSON.
 
-    Never overwrites status, outcome_action, or a corrected address. Reopens
-    the shipment on a higher attempt_no unless the customer opted out.
+    A higher attempt clears the active outcome unless the customer opted out.
+    Historical attempts and customer-corrected addresses remain intact.
     """
     awb = str(ndr_payload["awb"])
     tenant_fp = compute_api_key_fingerprint(tenant_api_key) if tenant_api_key else ""
@@ -249,6 +270,8 @@ def upsert_shipment_from_ndr(
             updated_at=now,
         )
         session.add(shipment)
+        session.flush()
+        active_attempt(session, shipment)
         session.commit()
         session.refresh(shipment)
 
@@ -319,6 +342,7 @@ def upsert_shipment_from_ndr(
             existing.outcome_action = None
 
     existing.updated_at = now
+    active_attempt(session, existing)
     session.commit()
     session.refresh(existing)
     return existing
@@ -388,6 +412,9 @@ def create_conversation(
         awb=awb,
         tenant_fingerprint=tenant_fp,
         channel=channel,
+        attempt_no=shipment.attempt_no,
+        owner_type="bot",
+        version=1,
         language=language,
         state="opened",
         eval_tms_api_key=(
@@ -551,6 +578,9 @@ def serialize_conversation(conversation: Conversation) -> dict[str, Any]:
         "id": conversation.id,
         "awb": conversation.awb,
         "channel": conversation.channel,
+        "attempt_no": conversation.attempt_no,
+        "version": conversation.version,
+        "owner_type": conversation.owner_type,
         "language": conversation.language,
         "state": conversation.state,
         "pending_action_json": None if conversation.channel == "eval" else conversation.pending_action_json,

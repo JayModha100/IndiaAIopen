@@ -8,6 +8,9 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session, object_session
+from sqlalchemy.orm.exc import StaleDataError
+
+from app.conversation_policy import ConversationTurn, can_emit_automated_reply
 
 from app.access_policy import decrypt_eval_credential
 
@@ -559,6 +562,8 @@ async def _execute_confirmed_action(
         session, tms_client, conversation, shipment, pending_action, now_ist,
         _resolve_conversation_api_key,
     )
+    if verified is None:
+        return []
     reply = (templates.completed(lang, shipment, action_name, pending_action)
              if verified else templates.escalated_ops(lang))
     return _save_agent_reply(session, conversation, lang, reply)
@@ -617,10 +622,13 @@ async def _handle_address_flow(
     # 2) Valid 6-digit pincode present -> check serviceability if not yet verified
     pincode_verified = bool(existing_draft and existing_draft.get("pincode_verified"))
     if merged.pincode and (parsed.pincode is not None or not pincode_verified):
+        expected = conversation.version
         try:
             api_key = _resolve_conversation_api_key(conversation)
             pin_info = await tms_client.check_pincode(merged.pincode, api_key=api_key)
         except (TMSClientError, ValueError) as exc:
+            if not can_emit_automated_reply(session, conversation.id, expected):
+                return []
             logger.warning("Pincode check failed for %s: %s", shipment.awb, type(exc).__name__)
             _save_pending_action(
                 conversation,
@@ -651,6 +659,8 @@ async def _handle_address_flow(
                 templates.pincode_check_failed(lang),
             )
 
+        if not can_emit_automated_reply(session, conversation.id, expected):
+            return []
         if not pin_info.get("valid", False) or not pin_info.get("serviceable", False):
             append_timeline_event(
                 session,
@@ -751,11 +761,32 @@ async def handle_customer_message(
     *,
     now_ist: datetime | None = None,
 ) -> list[str]:
+    async with ConversationTurn(conversation_id) as turn:
+        try:
+            return await _handle_turn(
+                session, tms_client, llm_client, conversation_id, text,
+                now_ist=now_ist, turn=turn,
+            )
+        except StaleDataError:
+            session.rollback()
+            return []
+
+
+async def _handle_turn(
+    session: Session,
+    tms_client: TMSClient,
+    llm_client: GeminiLLMClient | None,
+    conversation_id: str,
+    text: str,
+    *,
+    turn: ConversationTurn,
+    now_ist: datetime | None = None,
+) -> list[str]:
     """Process one customer message turn through guards, fast-paths, and LLM fallback."""
-    conversation = session.get(Conversation, conversation_id)
+    conversation = session.get(Conversation, conversation_id, populate_existing=True)
     if conversation is None:
         raise ValueError(f"Conversation {conversation_id} not found.")
-    shipment = session.get(Shipment, conversation.awb)
+    shipment = session.get(Shipment, conversation.awb, populate_existing=True)
     if shipment is None:
         raise ValueError(f"Shipment {conversation.awb} not found.")
 
@@ -794,6 +825,8 @@ async def handle_customer_message(
             source_awb=shipment.awb, commit=False,
         )
         conversation.opted_out = True
+        conversation.human_takeover = False
+        conversation.owner_type, conversation.owner_id = "none", None
         append_timeline_event(
             session, shipment.awb, "opt_out_triggered", "Customer opted out",
             conversation_id=conversation.id,
@@ -804,7 +837,8 @@ async def handle_customer_message(
         )
         return [record_stop_response(session, conversation, detected_lang)]
 
-    if conversation.human_takeover:
+    if (conversation.human_takeover or conversation.owner_type != "bot"
+            or conversation.attempt_no != shipment.attempt_no):
         return []
 
     # Fast-Path 2: Abuse (close_politely, no TMS write-back)
@@ -1203,16 +1237,21 @@ async def handle_customer_message(
     ):
         tenant_fp = conversation.tenant_fingerprint or shipment.tenant_fingerprint
         model_name = str(getattr(llm_client, "model", "") or "")
-        llm_res = await llm_client.classify_and_extract(
-            redacted_text=payload.sanitized_text,
-            history=payload.sanitized_history,
-            reason_code=shipment.reason_code,
-            brand=None,
-            cod_amount=None,
-            valid_dates=get_valid_reattempt_dates(ist_now),
-            language=detected_lang,
-            conversation_context=conv_ctx,
-        )
+        session.commit()
+        expected = conversation.version
+        async with turn.during_classification():
+            llm_res = await llm_client.classify_and_extract(
+                redacted_text=payload.sanitized_text,
+                history=payload.sanitized_history,
+                reason_code=shipment.reason_code,
+                brand=None,
+                cod_amount=None,
+                valid_dates=get_valid_reattempt_dates(ist_now),
+                language=detected_lang,
+                conversation_context=conv_ctx,
+            )
+        if not can_emit_automated_reply(session, conversation_id, expected):
+            return []
         if llm_res is not None:
             prompt_tokens = int(getattr(llm_res, "prompt_tokens", 0) or 0)
             completion_tokens = int(getattr(llm_res, "completion_tokens", 0) or 0)
@@ -1428,6 +1467,8 @@ def trigger_no_reply_reminder(
     tenant_fp = conversation.tenant_fingerprint or shipment.tenant_fingerprint
     if (
         conversation.human_takeover
+        or conversation.owner_type != "bot"
+        or conversation.attempt_no != shipment.attempt_no
         or conversation.opted_out
         or shipment.status == "opted_out"
         or is_phone_opted_out(

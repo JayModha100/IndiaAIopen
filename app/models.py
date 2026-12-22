@@ -13,6 +13,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -66,6 +67,30 @@ class Shipment(Base):
     )
 
 
+class DeliveryAttempt(Base):
+    """One NDR attempt per tenant and shipment, retained across reopenings."""
+
+    __tablename__ = "delivery_attempts"
+    __table_args__ = (
+        UniqueConstraint("tenant_key_hash", "awb", "attempt_no",
+                         name="uq_delivery_attempts_tenant_awb_attempt"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tenant_key_hash: Mapped[str] = mapped_column(String(64), index=True)
+    awb: Mapped[str] = mapped_column(String(64), ForeignKey("shipments.awb"), index=True)
+    attempt_no: Mapped[int] = mapped_column(Integer)
+    ndr_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    reason_code: Mapped[str] = mapped_column(String(64))
+    courier_remark: Mapped[str | None] = mapped_column(Text)
+    attempted_at: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(32), default="open", server_default="open")
+    outcome_action: Mapped[str | None] = mapped_column(String(64))
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
+
+
 class Conversation(Base):
     """Persisted customer conversation session for a shipment."""
 
@@ -102,6 +127,11 @@ class Conversation(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
+    attempt_no: Mapped[int | None] = mapped_column(Integer)
+    owner_type: Mapped[str] = mapped_column(String(16), default="bot", server_default="bot")
+    owner_id: Mapped[str | None] = mapped_column(String(128))
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
+    __mapper_args__ = {"version_id_col": version}
 
 
 class Message(Base):

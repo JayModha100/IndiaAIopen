@@ -16,6 +16,9 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import text
+from sqlalchemy.orm.exc import StaleDataError
+
+from app.conversation_policy import get_conversation_lock, set_conversation_ownership
 
 from app.agent import (
     generate_opener,
@@ -594,7 +597,7 @@ def get_ops_conversation_detail(
 
 
 @router.post("/api/ops/conversations/{conversation_id}/takeover")
-def toggle_human_takeover(
+async def toggle_human_takeover(
     conversation_id: str,
     payload: TakeoverRequest,
     request: Request,
@@ -602,46 +605,17 @@ def toggle_human_takeover(
 ) -> dict[str, Any]:
     """Enable or release human takeover for a conversation (including escalated_ops)."""
     session_factory = _get_session_factory(request)
-    with session_factory() as session:
-        conv, shipment = authorize_ops_conversation(
-            session, conversation_id, "takeover", get_runtime_settings(request)
-        )
-        if payload.enabled:
-            conv.human_takeover = True
-            conv.state = "human_takeover"
-            event_type = "human_takeover_enabled"
-            summary = "Human takeover enabled by ops agent"
-        else:
-            conv.human_takeover = False
-            if conv.state == "human_takeover":
-                restored_state = "awaiting_info"
-                if conv.pending_action_json:
-                    try:
-                        pending = json.loads(conv.pending_action_json)
-                        if isinstance(pending, dict) and pending.get("action") in {
-                            "reattempt",
-                            "address_update",
-                            "prepaid",
-                            "rto",
-                        }:
-                            restored_state = "awaiting_confirmation"
-                    except ValueError:
-                        pass
-                conv.state = restored_state
-            event_type = "human_takeover_released"
-            summary = "Human takeover released back to automation"
-
-        session.commit()
-        session.refresh(conv)
-        append_timeline_event(
-            session,
-            awb=conv.awb,
-            event_type=event_type,
-            summary=summary,
-            conversation_id=conv.id,
-            metadata={"enabled": payload.enabled},
-        )
-        return {"conversation": serialize_conversation(conv)}
+    async with get_conversation_lock(conversation_id):
+        with session_factory() as session:
+            conv, _ = authorize_ops_conversation(
+                session, conversation_id, "takeover", get_runtime_settings(request)
+            )
+            try:
+                set_conversation_ownership(session, conv, payload.enabled, _ops_user)
+            except StaleDataError as exc:
+                session.rollback()
+                raise HTTPException(409, "Conversation changed. Refresh and retry.") from exc
+            return {"conversation": serialize_conversation(conv)}
 
 
 @router.post("/api/ops/conversations/{conversation_id}/reply")
@@ -895,6 +869,7 @@ async def start_customer_chat(
                 session.query(Conversation)
                 .filter(
                     Conversation.awb == shipment.awb,
+                    Conversation.attempt_no == shipment.attempt_no,
                     Conversation.channel == "web_chat",
                     Conversation.state.notin_(list(TERMINAL_CONVERSATION_STATES)),
                 )

@@ -476,12 +476,15 @@ class TMSClient:
         api_key: str | None = None,
         ndr_id: str | None = None,
         project: Callable[[Session, dict], None] | None = None,
+        before_send: Callable[[Session], None] | None = None,
     ) -> dict[str, Any]:
         resolved_key = self._resolve_api_key(api_key)
         lock = self._coordinator().get_write_lock(resolved_key, awb)
 
         async with lock:
             with self._session_factory() as session:
+                if before_send:
+                    before_send(session)
                 entry, _created = get_or_create_intent(
                     session,
                     awb=awb,
@@ -505,6 +508,8 @@ class TMSClient:
 
             def record_attempt() -> None:
                 with self._session_factory() as attempt_session:
+                    if before_send:
+                        before_send(attempt_session)
                     mark_attempt(attempt_session, entry_id)
 
             body = None
@@ -684,6 +689,7 @@ class TMSClient:
         ndr_id: str | None = None,
         now_ist: datetime | None = None,
         project: Callable[[Session, dict], None] | None = None,
+        before_send: Callable[[Session], None] | None = None,
     ) -> dict[str, Any]:
         """Validate IST date/slot locally and idempotently schedule a re-attempt."""
         validate_reattempt(date_str, slot, now_ist=now_ist)
@@ -695,6 +701,7 @@ class TMSClient:
             api_key=api_key,
             ndr_id=ndr_id,
             project=project,
+            before_send=before_send,
         )
 
     async def update_address(
@@ -707,6 +714,7 @@ class TMSClient:
         api_key: str | None = None,
         ndr_id: str | None = None,
         project: Callable[[Session, dict], None] | None = None,
+        before_send: Callable[[Session], None] | None = None,
     ) -> dict[str, Any]:
         """Validate pincode format and serviceability, then idempotently update address."""
         clean_pincode = validate_pincode(pincode)
@@ -731,6 +739,7 @@ class TMSClient:
             api_key=api_key,
             ndr_id=ndr_id,
             project=project,
+            before_send=before_send,
         )
 
     async def switch_to_prepaid(
@@ -739,6 +748,7 @@ class TMSClient:
         api_key: str | None = None,
         ndr_id: str | None = None,
         project: Callable[[Session, dict], None] | None = None,
+        before_send: Callable[[Session], None] | None = None,
     ) -> dict[str, Any]:
         """Idempotently switch shipment payment mode to prepaid."""
         return await self._execute_ledgered_write(
@@ -749,6 +759,7 @@ class TMSClient:
             api_key=api_key,
             ndr_id=ndr_id,
             project=project,
+            before_send=before_send,
         )
 
     async def mark_rto(
@@ -758,6 +769,7 @@ class TMSClient:
         api_key: str | None = None,
         ndr_id: str | None = None,
         project: Callable[[Session, dict], None] | None = None,
+        before_send: Callable[[Session], None] | None = None,
     ) -> dict[str, Any]:
         """Idempotently mark shipment for Return-to-Origin."""
         return await self._execute_ledgered_write(
@@ -768,6 +780,7 @@ class TMSClient:
             api_key=api_key,
             ndr_id=ndr_id,
             project=project,
+            before_send=before_send,
         )
 
     async def mark_opt_out(
@@ -776,6 +789,7 @@ class TMSClient:
         api_key: str | None = None,
         ndr_id: str | None = None,
         project: Callable[[Session, dict], None] | None = None,
+        before_send: Callable[[Session], None] | None = None,
     ) -> dict[str, Any]:
         """Idempotently opt the shipment/customer out of further outreach."""
         return await self._execute_ledgered_write(
@@ -786,4 +800,5 @@ class TMSClient:
             api_key=api_key,
             ndr_id=ndr_id,
             project=project,
+            before_send=before_send,
         )

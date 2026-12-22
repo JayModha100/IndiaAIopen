@@ -19,8 +19,10 @@ config.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
 
 def check_stamp(*, ctx, step, **kwargs):
     """Reject an incompatible baseline stamp before the version transaction commits."""
-    if step.is_stamp and "0001_baseline_schema" in step.up_revision_ids and step.is_upgrade:
-        report = verify_schema_matches_metadata(ctx.connection)
+    if step.is_stamp and step.is_upgrade:
+        report = verify_schema_matches_metadata(
+            ctx.connection, baseline="0001_baseline_schema" in step.up_revision_ids
+        )
         if not report["matches"]:
             raise CommandError(f"Baseline stamp refused. Schema mismatch: {report}")
 
