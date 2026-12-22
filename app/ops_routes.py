@@ -25,12 +25,14 @@ from app.agent import (
 )
 import app.config as config_module
 from app.db import SessionLocal, normalize_database_url
-from app.ledger import compute_api_key_fingerprint
+from app.access_policy import (
+    authorize_ops_conversation, authorize_public_chat_conversation, ops_tenant,
+)
+from app.privacy_policy import sanitize_timeline
 from app.llm_client import GeminiLLMClient
 from app.models import Conversation, Message, Shipment
 from app.poller import poll_open_ndrs, sweep_no_reply_reminders
 from app.state_store import (
-    CLOSED_CONVERSATION_STATES,
     TERMINAL_CONVERSATION_STATES,
     CustomerOptedOutError,
     TenantMismatchError,
@@ -43,7 +45,6 @@ from app.state_store import (
     get_resolution_source,
     get_sanitized_writebacks,
     get_shipment_timeline,
-    is_phone_opted_out,
     serialize_conversation,
     upsert_shipment_from_ndr,
 )
@@ -173,7 +174,9 @@ def _verify_webhook_token(
     token: str | None, runtime_settings: config_module.Settings
 ) -> None:
     secret = runtime_settings.webhook_secret or ""
-    if not secret or not token:
+    if not secret:
+        return
+    if not token:
         raise HTTPException(status_code=401, detail="Invalid webhook token.")
     if not hmac.compare_digest(token.encode("utf-8"), secret.encode("utf-8")):
         raise HTTPException(status_code=401, detail="Invalid webhook token.")
@@ -383,11 +386,7 @@ def ops_metrics(
 ) -> dict[str, Any]:
     """Return live M5 Ops metrics strictly scoped to the active tenant and web_chat channel."""
     runtime_settings = get_runtime_settings(request)
-    tenant_fp = (
-        compute_api_key_fingerprint(runtime_settings.tms_api_key)
-        if runtime_settings.tms_api_key
-        else None
-    )
+    tenant_fp = ops_tenant(runtime_settings)
     session_factory = _get_session_factory(request)
     with session_factory() as session:
         return get_ops_metrics(session, tenant_fingerprint=tenant_fp)
@@ -400,11 +399,7 @@ def ops_analytics(
 ) -> dict[str, Any]:
     """Return tenant-scoped G1 analytics (funnel, breakdowns, LLM usage/cost, unit economics)."""
     runtime_settings = get_runtime_settings(request)
-    tenant_fp = (
-        compute_api_key_fingerprint(runtime_settings.tms_api_key)
-        if runtime_settings.tms_api_key
-        else None
-    )
+    tenant_fp = ops_tenant(runtime_settings)
     session_factory = _get_session_factory(request)
     with session_factory() as session:
         return get_ops_analytics(session, tenant_fingerprint=tenant_fp)
@@ -461,11 +456,7 @@ def list_ops_conversations(
 ) -> dict[str, Any]:
     """Return filterable conversation list joined with shipment summary, priority, and latest message."""
     runtime_settings = get_runtime_settings(request)
-    tenant_fp = (
-        compute_api_key_fingerprint(runtime_settings.tms_api_key)
-        if runtime_settings.tms_api_key
-        else None
-    )
+    tenant_fp = ops_tenant(runtime_settings)
     session_factory = _get_session_factory(request)
     with session_factory() as session:
         query = (
@@ -473,8 +464,8 @@ def list_ops_conversations(
             .join(Shipment, Conversation.awb == Shipment.awb)
             .filter(Conversation.channel == "web_chat")
         )
-        if tenant_fp is not None:
-            query = query.filter(Conversation.tenant_fingerprint == tenant_fp)
+        query = query.filter(Conversation.tenant_fingerprint == tenant_fp,
+                             Shipment.tenant_fingerprint == tenant_fp)
         if status:
             statuses = [part.strip() for part in status.split(",") if part.strip()]
             if statuses:
@@ -546,26 +537,26 @@ def get_ops_conversation_detail(
     runtime_settings = get_runtime_settings(request)
     session_factory = _get_session_factory(request)
     with session_factory() as session:
-        conv = session.get(Conversation, conversation_id)
-        if conv is None:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
-        shipment = session.get(Shipment, conv.awb)
-        if shipment is None:
-            raise HTTPException(status_code=404, detail="Shipment not found.")
-
-        messages = (
+        conv, shipment = authorize_ops_conversation(
+            session, conversation_id, "read", runtime_settings
+        )
+        messages = [] if conv.channel == "eval" else (
             session.query(Message)
             .filter(Message.conversation_id == conv.id)
             .order_by(Message.created_at.asc(), Message.id.asc())
             .all()
         )
         timeline = get_shipment_timeline(session, conv.awb)
+        if conv.channel == "eval":
+            # Smoke inspection only: never expose free text, pending payloads,
+            # unrelated threads, raw metadata or credential-bearing fields.
+            timeline = [event for event in timeline if event.conversation_id in {None, conv.id}]
         rto_risk, rto_risk_reason = compute_rto_risk(
             shipment, runtime_settings=runtime_settings
         )
         resolution_source = get_resolution_source(session, conv, shipment)
         tenant_fp = conv.tenant_fingerprint or shipment.tenant_fingerprint
-        writebacks = get_sanitized_writebacks(
+        writebacks = [] if conv.channel == "eval" else get_sanitized_writebacks(
             session, conv.awb, tenant_fingerprint=tenant_fp
         )
         conv_payload = serialize_conversation(conv)
@@ -573,26 +564,32 @@ def get_ops_conversation_detail(
         conv_payload["rto_risk_reason"] = rto_risk_reason
         conv_payload["resolution_source"] = resolution_source
 
+        shipment_payload = _serialize_shipment_safe(shipment)
+        if conv.channel == "eval":
+            shipment_payload = {k: shipment_payload[k] for k in (
+                "awb", "status", "outcome_action", "reason_code", "customer_phone",
+            )}
+
+        def serialize_event(ev):
+            metadata = json.loads(ev.metadata_json) if ev.metadata_json else None
+            summary = ev.summary
+            if conv.channel == "eval":
+                summary, metadata = sanitize_timeline(ev.event_type, metadata)
+            return {
+                "id": ev.id, "awb": ev.awb, "conversation_id": ev.conversation_id,
+                "event_type": ev.event_type, "summary": summary, "metadata": metadata,
+                "created_at": ev.created_at.isoformat() if ev.created_at else None,
+            }
+
         return {
             "conversation": conv_payload,
             "rto_risk": rto_risk,
             "rto_risk_reason": rto_risk_reason,
             "resolution_source": resolution_source,
-            "shipment": _serialize_shipment_safe(shipment),
+            "shipment": shipment_payload,
             "messages": [_serialize_message(m) for m in messages],
             "writebacks": writebacks,
-            "timeline": [
-                {
-                    "id": ev.id,
-                    "awb": ev.awb,
-                    "conversation_id": ev.conversation_id,
-                    "event_type": ev.event_type,
-                    "summary": ev.summary,
-                    "metadata": json.loads(ev.metadata_json) if ev.metadata_json else None,
-                    "created_at": ev.created_at.isoformat() if ev.created_at else None,
-                }
-                for ev in timeline
-            ],
+            "timeline": [serialize_event(ev) for ev in timeline],
         }
 
 
@@ -606,31 +603,10 @@ def toggle_human_takeover(
     """Enable or release human takeover for a conversation (including escalated_ops)."""
     session_factory = _get_session_factory(request)
     with session_factory() as session:
-        conv = session.get(Conversation, conversation_id)
-        if conv is None:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
-        shipment = session.get(Shipment, conv.awb)
-        if shipment is None:
-            raise HTTPException(status_code=404, detail="Shipment not found.")
-
-        tenant_fp = conv.tenant_fingerprint or shipment.tenant_fingerprint
+        conv, shipment = authorize_ops_conversation(
+            session, conversation_id, "takeover", get_runtime_settings(request)
+        )
         if payload.enabled:
-            if (
-                conv.opted_out
-                or shipment.status == "opted_out"
-                or is_phone_opted_out(
-                    session, shipment.customer_phone, tenant_fingerprint=tenant_fp
-                )
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Customer has opted out; takeover is disabled.",
-                )
-            if conv.state in TERMINAL_CONVERSATION_STATES:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"Cannot enable takeover on terminal conversation (state={conv.state}).",
-                )
             conv.human_takeover = True
             conv.state = "human_takeover"
             event_type = "human_takeover_enabled"
@@ -682,38 +658,9 @@ def post_ops_reply(
 
     session_factory = _get_session_factory(request)
     with session_factory() as session:
-        conv = session.get(Conversation, conversation_id)
-        if conv is None:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
-        shipment = session.get(Shipment, conv.awb)
-        if shipment is None:
-            raise HTTPException(status_code=404, detail="Shipment not found.")
-
-        tenant_fp = conv.tenant_fingerprint or shipment.tenant_fingerprint
-        if (
-            conv.opted_out
-            or shipment.status == "opted_out"
-            or is_phone_opted_out(
-                session, shipment.customer_phone, tenant_fingerprint=tenant_fp
-            )
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="Customer has opted out; outbound messages are blocked.",
-            )
-
-        if not conv.human_takeover:
-            raise HTTPException(
-                status_code=409,
-                detail="Human takeover must be enabled before sending a manual ops reply.",
-            )
-
-        if conv.state in TERMINAL_CONVERSATION_STATES:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Cannot reply to a terminal conversation (state={conv.state}).",
-            )
-
+        conv, shipment = authorize_ops_conversation(
+            session, conversation_id, "reply", get_runtime_settings(request)
+        )
         msg = add_message(session, conv.id, "human_ops", clean_text)
         append_timeline_event(
             session,
@@ -732,55 +679,11 @@ def post_ops_reminder(
     _ops_user: str = Depends(require_ops_auth),
 ) -> dict[str, Any]:
     """Manually trigger 1 polite reminder or escalate to ops on second trigger (web_chat only)."""
-    runtime_settings = get_runtime_settings(request)
     session_factory = _get_session_factory(request)
     with session_factory() as session:
-        conv = session.get(Conversation, conversation_id)
-        if conv is None:
-            raise HTTPException(status_code=404, detail="Conversation not found.")
-        shipment = session.get(Shipment, conv.awb)
-        if shipment is None:
-            raise HTTPException(status_code=404, detail="Shipment not found.")
-
-        if conv.channel != "web_chat":
-            raise HTTPException(
-                status_code=409,
-                detail="Reminders are only allowed on web_chat conversations.",
-            )
-
-        tenant_fp = conv.tenant_fingerprint or shipment.tenant_fingerprint
-        if runtime_settings.tms_api_key:
-            expected_fp = compute_api_key_fingerprint(runtime_settings.tms_api_key)
-            if tenant_fp != expected_fp:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Conversation belongs to a different tenant.",
-                )
-
-        if (
-            conv.opted_out
-            or shipment.status == "opted_out"
-            or is_phone_opted_out(
-                session, shipment.customer_phone, tenant_fingerprint=tenant_fp
-            )
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="Customer has opted out; reminders are blocked.",
-            )
-
-        if conv.human_takeover:
-            raise HTTPException(
-                status_code=409,
-                detail="Reminders are suppressed while human takeover is active.",
-            )
-
-        if conv.state in CLOSED_CONVERSATION_STATES:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Conversation is already closed (state={conv.state}).",
-            )
-
+        conv, shipment = authorize_ops_conversation(
+            session, conversation_id, "reminder", get_runtime_settings(request)
+        )
         replies = trigger_no_reply_reminder(session, conv.id)
         session.refresh(conv)
         return {
@@ -799,6 +702,7 @@ def _sweep_reminders_sync(
             reminder_after_minutes=runtime_settings.reminder_after_minutes,
             escalate_after_minutes=runtime_settings.escalate_after_minutes,
             tenant_api_key=runtime_settings.tms_api_key,
+            runtime_settings=runtime_settings,
         )
 
 
@@ -957,16 +861,8 @@ async def start_customer_chat(
             shipment = session.get(Shipment, requested_awb)
             ndr_payload: dict[str, Any] | None = None
             if shipment is not None:
-                if (
-                    runtime_settings.tms_api_key
-                    and shipment.tenant_fingerprint
-                    and shipment.tenant_fingerprint
-                    != compute_api_key_fingerprint(runtime_settings.tms_api_key)
-                ):
-                    raise HTTPException(
-                        status_code=409,
-                        detail=f"Shipment AWB {requested_awb} belongs to a different tenant.",
-                    )
+                if shipment.tenant_fingerprint != ops_tenant(runtime_settings):
+                    raise HTTPException(403, "Shipment access denied.")
             else:
                 if not runtime_settings.tms_api_key:
                     raise HTTPException(
@@ -1006,6 +902,7 @@ async def start_customer_chat(
                 .first()
             )
             if existing_conv is not None:
+                authorize_public_chat_conversation(session, existing_conv.id, runtime_settings)
                 msgs = (
                     session.query(Message)
                     .filter(Message.conversation_id == existing_conv.id)
@@ -1115,12 +1012,9 @@ def get_customer_chat(conversation_id: str, request: Request) -> dict[str, Any]:
     conv_uuid = _parse_uuid_or_404(conversation_id)
     session_factory = _get_session_factory(request)
     with session_factory() as session:
-        conv = session.get(Conversation, conv_uuid)
-        if conv is None or conv.channel != "web_chat":
-            raise HTTPException(status_code=404, detail="Conversation not found.")
-        shipment = session.get(Shipment, conv.awb)
-        if shipment is None:
-            raise HTTPException(status_code=404, detail="Shipment not found.")
+        conv, shipment = authorize_public_chat_conversation(
+            session, conv_uuid, get_runtime_settings(request)
+        )
 
         msgs = (
             session.query(Message)
@@ -1145,13 +1039,15 @@ async def post_customer_chat_message(
     """Process a customer message inside a UUID-addressed web_chat conversation."""
     conv_uuid = _parse_uuid_or_404(conversation_id)
     session_factory = _get_session_factory(request)
-    tms_client = _get_tms_client(request)
-    llm_client = _get_llm_client(request)
+    runtime_settings = get_runtime_settings(request)
 
     with session_factory() as session:
-        conv = session.get(Conversation, conv_uuid)
-        if conv is None or conv.channel != "web_chat":
-            raise HTTPException(status_code=404, detail="Conversation not found.")
+        conv, _ = authorize_public_chat_conversation(
+            session, conv_uuid, runtime_settings
+        )
+        session.info["runtime_settings"] = runtime_settings
+        tms_client = _get_tms_client(request)
+        llm_client = _get_llm_client(request)
 
         try:
             replies = await handle_customer_message(
@@ -1181,13 +1077,13 @@ async def post_customer_chat_message(
 # --- Webhook Endpoint (/api/webhooks/ndr) ---
 
 
-async def _handle_ndr_webhook(
+@router.post("/api/webhooks/ndr")
+async def ingest_ndr_webhook(
     payload: WebhookNdrRequest,
-    token: str | None,
     request: Request,
 ) -> dict[str, Any]:
     runtime_settings = get_runtime_settings(request)
-    _verify_webhook_token(token, runtime_settings)
+    _verify_webhook_token(request.headers.get("X-Webhook-Secret"), runtime_settings)
 
     awb = (payload.awb or "").strip()
     if not awb:
@@ -1235,23 +1131,3 @@ async def _handle_ndr_webhook(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return {"status": "accepted", "awb": shipment.awb}
-
-
-@router.post("/api/webhooks/ndr")
-async def ingest_ndr_webhook_query(
-    payload: WebhookNdrRequest,
-    request: Request,
-    token: str | None = Query(default=None),
-) -> dict[str, Any]:
-    """Ingest TMS webhook using secret URL query token (?token=...) and verify AWB with TMS."""
-    return await _handle_ndr_webhook(payload, token, request)
-
-
-@router.post("/api/webhooks/ndr/{token}")
-async def ingest_ndr_webhook_path(
-    token: str,
-    payload: WebhookNdrRequest,
-    request: Request,
-) -> dict[str, Any]:
-    """Ingest TMS webhook using secret URL path token and verify AWB with TMS."""
-    return await _handle_ndr_webhook(payload, token, request)

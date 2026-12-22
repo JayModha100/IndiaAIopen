@@ -11,6 +11,10 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from app.access_policy import (
+    EvalCredentialExpiredError, SecretAndPIIRedactingFilter,
+    decrypt_eval_credential, purge_expired_eval_credentials,
+)
 from app.agent import generate_opener, handle_customer_message, normalize_language
 import app.config as config_module
 from app.config import settings
@@ -20,6 +24,7 @@ from app.models import Conversation
 from app.ops_routes import require_ops_auth, router as ops_router
 from app.poller import poll_open_ndrs, sweep_no_reply_reminders
 from app.state_store import (
+    CLOSED_CONVERSATION_STATES,
     CustomerOptedOutError,
     TenantMismatchError,
     add_message,
@@ -29,6 +34,13 @@ from app.state_store import (
 from app.tms_client import TMSClient, TMSClientError
 
 logger = logging.getLogger(__name__)
+
+# Parent logger filters do not run on propagated child records.
+_redactor = SecretAndPIIRedactingFilter()
+for _name in ("app", "app.main", "app.ops_routes", "app.agent", "app.tms_client",
+              "app.llm_client", "app.poller", "app.access_policy", "app.writeback_service",
+              "app.state_store", "uvicorn.access", "uvicorn.error", "httpx", "httpcore"):
+    logging.getLogger(_name).addFilter(_redactor)
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -57,6 +69,7 @@ def _run_sweep_sync(
             reminder_after_minutes=runtime_settings.reminder_after_minutes,
             escalate_after_minutes=runtime_settings.escalate_after_minutes,
             tenant_api_key=runtime_settings.tms_api_key,
+            runtime_settings=runtime_settings,
         )
 
 
@@ -130,9 +143,13 @@ app.mount("/static", StaticFiles(directory=str(_STATIC_DIR), html=False), name="
 app.include_router(ops_router)
 
 
+def _runtime_settings() -> config_module.Settings:
+    return getattr(app.state, "settings_override", None) or settings
+
+
 def _ensure_eval_hooks_enabled() -> None:
     enabled = getattr(app.state, "eval_hooks_enabled", None)
-    is_enabled = settings.enable_eval_hooks if enabled is None else bool(enabled)
+    is_enabled = _runtime_settings().enable_eval_hooks if enabled is None else bool(enabled)
     if not is_enabled:
         raise HTTPException(status_code=404, detail="Not Found")
 
@@ -192,9 +209,14 @@ async def create_eval_conversation(
 ) -> dict[str, Any]:
     """Start an eval conversation for a single AWB fetched via GET /v1/ndr?awb=..."""
     _ensure_eval_hooks_enabled()
+    runtime = _runtime_settings()
+    session_factory = _get_session_factory()
+    with session_factory() as session:
+        purge_expired_eval_credentials(session, runtime)
 
     tms_client = _get_tms_client()
-    session_factory = _get_session_factory()
+    if not payload.tms_api_key.strip():
+        raise HTTPException(422, "Evaluator credential is required.")
 
     try:
         ndr_response = await tms_client.get_ndr_by_awb(
@@ -228,7 +250,10 @@ async def create_eval_conversation(
                 channel="eval",
                 language=lang,
                 eval_tms_api_key=payload.tms_api_key,
+                runtime_settings=runtime,
             )
+        except ValueError as exc:
+            raise HTTPException(422, "Cannot store evaluator credential.") from exc
         except CustomerOptedOutError:
             existing_conv = (
                 session.query(Conversation)
@@ -268,6 +293,16 @@ async def post_eval_message(
         conv = session.get(Conversation, conversation_id)
         if conv is None or conv.channel != "eval":
             raise HTTPException(status_code=404, detail="Conversation not found.")
+
+        runtime = _runtime_settings()
+        session.info["runtime_settings"] = runtime
+        try:
+            # Check inactivity before adding a message can refresh last_message_at.
+            if conv.eval_tms_api_key or conv.state not in CLOSED_CONVERSATION_STATES:
+                if not decrypt_eval_credential(conv.eval_tms_api_key, conv, runtime):
+                    raise EvalCredentialExpiredError("Evaluator credential expired. Start a new conversation.")
+        except EvalCredentialExpiredError as exc:
+            raise HTTPException(410, str(exc)) from exc
 
         try:
             replies = await handle_customer_message(

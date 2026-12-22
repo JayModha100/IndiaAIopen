@@ -395,12 +395,12 @@ def test_webhook_requires_secret_fetches_tms_by_awb_only_and_ignores_unknown_awb
             # Forged webhooks without token or wrong token -> 401
             assert client.post("/api/webhooks/ndr", json={"awb": "KNOWN-WH-01"}).status_code == 401
             assert client.post("/api/webhooks/ndr?token=forged", json={"awb": "KNOWN-WH-01"}).status_code == 401
-            assert client.post("/api/webhooks/ndr/forged-path", json={"awb": "KNOWN-WH-01"}).status_code == 401
+            assert client.post("/api/webhooks/ndr/forged-path", json={"awb": "KNOWN-WH-01"}).status_code == 404
             assert fetched_awbs == []
 
             # Valid webhook with spoofed extra fields in body: ignores spoofed fields, uses TMS ?awb= data
             ok_resp = client.post(
-                "/api/webhooks/ndr?token=whsec-real-secret",
+                "/api/webhooks/ndr", headers={"X-Webhook-Secret": "whsec-real-secret"},
                 json={
                     "awb": "KNOWN-WH-01",
                     "brand": "FORGED-BRAND",
@@ -413,7 +413,7 @@ def test_webhook_requires_secret_fetches_tms_by_awb_only_and_ignores_unknown_awb
 
             # Unknown AWB -> ignored with 0 shipments written
             unknown_resp = client.post(
-                "/api/webhooks/ndr/whsec-real-secret",
+                "/api/webhooks/ndr", headers={"X-Webhook-Secret": "whsec-real-secret"},
                 json={"awb": "GHOST-AWB-999"},
             )
             assert unknown_resp.status_code == 200
@@ -546,11 +546,11 @@ def test_channel_isolation_between_public_chat_and_eval_endpoints(
             assert new_web_id != eval_conv.id
             assert client.get(f"/api/chat/{new_web_id}").status_code == 200
 
-            # Manual reminder on eval conversation is rejected (409)
+            # Manual reminder on eval conversation is rejected (403)
             rem_eval = client.post(
                 f"/api/ops/conversations/{eval_conv.id}/reminder", auth=auth
             )
-            assert rem_eval.status_code == 409
+            assert rem_eval.status_code == 403
     finally:
         _cleanup_app_state()
 

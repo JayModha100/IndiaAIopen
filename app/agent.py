@@ -7,7 +7,9 @@ import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
+
+from app.access_policy import decrypt_eval_credential
 
 from app import reply_templates as templates
 from app.reply_templates import (
@@ -47,13 +49,15 @@ class MissingEvalCredentialError(ValueError):
 
 def _resolve_conversation_api_key(conversation: Conversation) -> str | None:
     """Resolve TMS API key without ever falling back to settings for eval conversations."""
+    session = object_session(conversation)
+    runtime = session.info.get("runtime_settings", settings) if session else settings
     if conversation.channel == "eval":
         if not conversation.eval_tms_api_key:
             raise MissingEvalCredentialError(
                 f"Eval conversation {conversation.id} has no active eval_tms_api_key."
             )
-        return conversation.eval_tms_api_key
-    return conversation.eval_tms_api_key or settings.tms_api_key or None
+        return decrypt_eval_credential(conversation.eval_tms_api_key, conversation, runtime)
+    return runtime.tms_api_key or None
 
 _TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")

@@ -8,3 +8,4 @@ tzdata==2026.6
 sqlalchemy==2.1.10
 psycopg[binary]==3.3.10
 phonenumberslite==9.0.21
+cryptography==51.0.1

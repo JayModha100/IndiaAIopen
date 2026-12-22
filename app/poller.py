@@ -7,6 +7,7 @@ import logging
 
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.access_policy import purge_expired_eval_credentials
 from app.agent import generate_opener, normalize_language, trigger_no_reply_reminder
 import app.config as config_module
 from app.ledger import compute_api_key_fingerprint
@@ -188,9 +189,11 @@ def sweep_no_reply_reminders(
     escalate_after_minutes: int | None = None,
     *,
     tenant_api_key: str | None = None,
+    runtime_settings: config_module.Settings | None = None,
 ) -> dict[str, int]:
     """Sweep eligible active web_chat conversations for the active tenant."""
     now = _ensure_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
+    purge_expired_eval_credentials(session, runtime_settings or config_module.settings, now)
     rem_minutes = (
         config_module.settings.reminder_after_minutes
         if reminder_after_minutes is None

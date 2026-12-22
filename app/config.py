@@ -1,9 +1,10 @@
 """Configuration management for Dellivery NDR Rescue."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import os
 
+from cryptography.fernet import Fernet
 from dotenv import load_dotenv
 
 
@@ -56,7 +57,9 @@ class Settings:
     max_new_conversations_per_poll: int = 5
     ops_username: str = "ops"
     ops_password: str = ""
-    webhook_secret: str = ""
+    webhook_secret: str = field(default="", repr=False)
+    credential_encryption_key: str = field(default="", repr=False)
+    eval_credential_ttl_minutes: int = 60
     risk_high_min_attempt: int = 2
     risk_high_cod_amount: int = 1000
     risk_medium_min_attempt: int = 2
@@ -92,7 +95,18 @@ def require_llm_pricing(cfg: Settings | None = None) -> tuple[float, float, floa
 def load_settings() -> Settings:
     """Load configuration from .env (if present) and process environment."""
     load_dotenv()
+    key = os.getenv("CREDENTIAL_ENCRYPTION_KEY", "").strip()
+    production = _parse_bool(os.getenv("RENDER")) or any(
+        os.getenv(name, "").strip().lower() in {"prod", "production"}
+        for name in ("APP_ENV", "ENVIRONMENT")
+    )
+    if production and not key:
+        raise ValueError("CREDENTIAL_ENCRYPTION_KEY is required in production.")
+    if key:
+        Fernet(key)
     loaded = Settings(
+        credential_encryption_key=key,
+        eval_credential_ttl_minutes=_parse_int(os.getenv("EVAL_CREDENTIAL_TTL_MINUTES"), 60),
         tms_base_url=os.getenv(
             "TMS_BASE_URL", "https://d2fx6o52qv8n2b.cloudfront.net"
         ).rstrip("/"),

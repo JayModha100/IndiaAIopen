@@ -9,6 +9,7 @@ from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.orm import Session, aliased
 
 import app.config as config_module
+from app.access_policy import encrypt_eval_credential
 from app.ledger import WritebackEntry, compute_api_key_fingerprint
 from app.models import (
     Conversation,
@@ -356,6 +357,7 @@ def create_conversation(
     channel: str = "web_chat",
     language: str = "en",
     eval_tms_api_key: str | None = None,
+    runtime_settings: config_module.Settings | None = None,
 ) -> Conversation:
     """Create a conversation unless the shipment/customer phone has opted out."""
     shipment = session.get(Shipment, awb)
@@ -388,7 +390,10 @@ def create_conversation(
         channel=channel,
         language=language,
         state="opened",
-        eval_tms_api_key=eval_tms_api_key,
+        eval_tms_api_key=(
+            encrypt_eval_credential(eval_tms_api_key, runtime_settings or config_module.settings)
+            if channel == "eval" and eval_tms_api_key else None
+        ),
         started_at=now,
         updated_at=now,
     )
@@ -548,7 +553,7 @@ def serialize_conversation(conversation: Conversation) -> dict[str, Any]:
         "channel": conversation.channel,
         "language": conversation.language,
         "state": conversation.state,
-        "pending_action_json": conversation.pending_action_json,
+        "pending_action_json": None if conversation.channel == "eval" else conversation.pending_action_json,
         "reminder_sent": conversation.reminder_sent,
         "human_takeover": conversation.human_takeover,
         "opted_out": conversation.opted_out,
@@ -924,7 +929,7 @@ def get_sanitized_writebacks(
 ) -> list[dict[str, Any]]:
     """Return sanitized writeback_ledger records for an AWB without PII or secrets."""
     query = session.query(WritebackEntry).filter(WritebackEntry.awb == awb)
-    if tenant_fingerprint:
+    if tenant_fingerprint is not None:
         query = query.filter(WritebackEntry.tenant_fingerprint == tenant_fingerprint)
     entries = query.order_by(WritebackEntry.id.asc()).all()
     return [
