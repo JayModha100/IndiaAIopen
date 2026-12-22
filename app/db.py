@@ -1,6 +1,6 @@
 """SQLAlchemy database engine, session factory, and schema initialization."""
 
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Connection, Engine, UniqueConstraint, create_engine, inspect
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import settings
@@ -45,3 +45,85 @@ def init_db(target_engine: Engine | None = None) -> None:
 
     bind_engine = target_engine or engine
     Base.metadata.create_all(bind=bind_engine)
+
+
+def _column_matches(column, reflected, dialect) -> bool:
+    expected = column.type.compile(dialect=dialect)
+    actual = reflected["type"].compile(dialect=dialect)
+    if dialect.name == "postgresql":
+        # PostgreSQL stores unqualified FLOAT as a double, and SERIAL as an
+        # integer backed by a sequence. REAL and non-generated IDs still differ.
+        if expected == "FLOAT":
+            expected = "DOUBLE PRECISION"
+        if column.autoincrement is True:
+            if not (reflected["default"] or "").startswith("nextval("):
+                return False
+        elif reflected["default"] is not None:
+            return False
+    elif reflected["default"] is not None:
+        return False
+    return expected == actual and column.nullable == reflected["nullable"]
+
+
+def verify_schema_matches_metadata(engine: Engine | Connection) -> dict:
+    """Read-only baseline preflight. Inspect the intended target before stamping.
+
+    A mismatch requires operator review. The Alembic version table is bookkeeping
+    and is ignored on both legacy and versioned databases.
+    """
+    import app.ledger  # noqa: F401
+    import app.models  # noqa: F401
+
+    if isinstance(engine, Engine):
+        with engine.connect() as connection:
+            return verify_schema_matches_metadata(connection)
+
+    inspector = inspect(engine)
+    tables = Base.metadata.tables
+    actual = set(inspector.get_table_names()) - {"alembic_version"}
+    missing_columns, extra_columns, changed_columns = {}, {}, {}
+    index_mismatches, constraint_mismatches = {}, {}
+    for name in sorted(actual.intersection(tables)):
+        table = tables[name]
+        columns = {col["name"]: col for col in inspector.get_columns(name)}
+        expected = set(table.c.keys())
+        if missing := sorted(expected - columns.keys()):
+            missing_columns[name] = missing
+        if extra := sorted(columns.keys() - expected):
+            extra_columns[name] = extra
+        for key in sorted(expected.intersection(columns)):
+            if not _column_matches(table.c[key], columns[key], engine.dialect):
+                changed_columns.setdefault(name, []).append(key)
+
+        indexes = {idx.name: (tuple(idx.columns.keys()), idx.unique) for idx in table.indexes}
+        existing = {
+            idx["name"]: (tuple(idx["column_names"]), bool(idx["unique"]))
+            for idx in inspector.get_indexes(name) if not idx.get("duplicates_constraint")
+        }
+        changed = sorted(k for k in indexes.keys() | existing.keys() if indexes.get(k) != existing.get(k))
+        if changed:
+            index_mismatches[name] = changed
+
+        if list(table.primary_key.columns.keys()) != inspector.get_pk_constraint(name)["constrained_columns"]:
+            constraint_mismatches.setdefault(name, []).append("primary_key")
+        unique = {(c.name, tuple(c.columns.keys())) for c in table.constraints if isinstance(c, UniqueConstraint)}
+        found_unique = {(c["name"], tuple(c["column_names"])) for c in inspector.get_unique_constraints(name)}
+        if unique != found_unique:
+            constraint_mismatches.setdefault(name, []).append("unique")
+        fks = {(tuple(fk.column_keys), fk.referred_table.name,
+                tuple(e.column.name for e in fk.elements)) for fk in table.foreign_key_constraints}
+        found_fks = {(tuple(fk["constrained_columns"]), fk["referred_table"],
+                      tuple(fk["referred_columns"])) for fk in inspector.get_foreign_keys(name)}
+        if fks != found_fks:
+            constraint_mismatches.setdefault(name, []).append("foreign_key")
+
+    report = {
+        "missing_tables": sorted(tables.keys() - actual),
+        "extra_tables": sorted(actual - tables.keys()),
+        "missing_columns": missing_columns,
+        "extra_columns": extra_columns,
+        "changed_columns": changed_columns,
+        "index_mismatches": index_mismatches,
+        "constraint_mismatches": constraint_mismatches,
+    }
+    return {"matches": not any(report.values()), **report}

@@ -12,6 +12,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 COPY docs ./docs
+COPY alembic.ini THIRD_PARTY_NOTICES.md ./
+COPY migrations ./migrations
 
 RUN chown -R appuser:appuser /app
 USER appuser
