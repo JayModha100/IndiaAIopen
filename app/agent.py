@@ -184,7 +184,6 @@ _PURE_AFFIRMATIONS = frozenset(
         "yes correct",
         "yes confirmed",
         "yes please",
-        "yes cancel it",
         "correct",
         "ok",
         "okay",
@@ -213,7 +212,6 @@ _PURE_AFFIRMATIONS = frozenset(
         "haan ji",
         "haan theek hai",
         "haan kar do",
-        "haan cancel karo",
         "ok hai",
         "kar do",
         "हाँ",
@@ -225,13 +223,21 @@ _PURE_AFFIRMATIONS = frozenset(
         "जी",
         "जी हाँ",
         "हाँ ठीक है",
-        "हाँ रद्द करें",
         "ஆம்",
         "ஆம் சரி",
         "சரி",
         "சரி தான்",
         "ஆமாம்",
         "ஆமா",
+    }
+)
+
+# Cancellation-specific affirmations: valid ONLY when confirming a pending RTO action.
+_RTO_AFFIRMATIONS = frozenset(
+    {
+        "yes cancel it",
+        "haan cancel karo",
+        "हाँ रद्द करें",
     }
 )
 
@@ -284,7 +290,9 @@ _DATE_OFFSET_PATTERNS: list[tuple[re.Pattern[str], int]] = [
 _EXPLICIT_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 
 _OFF_TOPIC_RE = re.compile(
-    r"\b(?:cricket|match|score|jeeta|recommend)\b|मैच|जीता|மேட்ச்|ஜெயித்தார்",
+    r"\b(?:cricket|match|score|jeeta|recommend|weather|mausam|news|movie|joke|recipe)\b"
+    r"|मैच|जीता|क्रिकेट|स्कोर|मौसम|समाचार"
+    r"|மேட்ச்|ஜெயித்தார்|வானிலை|கிரிக்கெட்|செய்தி",
     re.IGNORECASE,
 )
 _DELIVERY_CONTEXT_RE = re.compile(
@@ -314,7 +322,7 @@ _RTO_RE = re.compile(
     r"\b(?:cancel|return\s+it|never\s+ordered|didn't\s+order|did\s+not\s+order|"
     r"don't\s+want|dont\s+want|not\s+interested|send\s+it\s+back)\b"
     r"|\b(?:order\s+hi\s+nahi|nahi\s+chahiye|wapas\s+le\s+jao|wapas\s+bhej|cancel\s+karo)\b"
-    r"|वापस\s*ले\s*जाइए|नहीं\s*चाहिए|ऑर्डर\s*नहीं\s*किया|रद्द\s*कीजिए"
+    r"|वापस\s*ले\s*जाइए|नहीं\s*चाहिए|ऑर्डर\s*नहीं\s*किया|रद्द\s*(?:कीजिए|करें|कर\s*दो)"
     r"|இனி\s*வேண்டாம்|திருப்பி\s*அனுப்புங்கள்|ரத்து\s*செய்யுங்கள்|ஆர்டர்\s*செய்யவில்லை"
     r")",
     re.IGNORECASE,
@@ -491,14 +499,30 @@ def _is_no_promise_request(text: str) -> bool:
     return any(pat in lowered for pat in _NO_PROMISE_PATTERNS)
 
 
-def _is_pure_affirmation(text: str) -> bool:
+def _normalize_confirmation_text(text: str) -> str:
+    cleaned = re.sub(r"[.!?,।'\"]+", "", text).strip().lower()
+    return re.sub(r"\s+", " ", cleaned)
+
+
+def _is_rto_affirmation(text: str) -> bool:
     if not isinstance(text, str) or not text.strip():
         return False
     if _CORRECTION_CONJUNCTION_RE.search(text):
         return False
-    cleaned = re.sub(r"[.!?,।'\"]+", "", text).strip().lower()
-    cleaned = re.sub(r"\s+", " ", cleaned)
-    return cleaned in _PURE_AFFIRMATIONS
+    return _normalize_confirmation_text(text) in _RTO_AFFIRMATIONS
+
+
+def _is_pure_affirmation(text: str, *, pending_action_type: str | None = None) -> bool:
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if _CORRECTION_CONJUNCTION_RE.search(text):
+        return False
+    cleaned = _normalize_confirmation_text(text)
+    if cleaned in _PURE_AFFIRMATIONS:
+        return True
+    if pending_action_type == "rto" and cleaned in _RTO_AFFIRMATIONS:
+        return True
+    return False
 
 
 def _is_pure_negation(text: str) -> bool:
@@ -1242,8 +1266,13 @@ async def handle_customer_message(
 
     # Fast-Path 3: Pending Confirmation (state == "awaiting_confirmation")
     if conversation.state == "awaiting_confirmation":
-        if _is_pure_affirmation(text):
-            if pending_action and pending_action.get("action") in {
+        pending_type = (
+            str(pending_action.get("action"))
+            if isinstance(pending_action, dict) and pending_action.get("action")
+            else None
+        )
+        if _is_pure_affirmation(text, pending_action_type=pending_type):
+            if pending_type in {
                 "reattempt",
                 "address_update",
                 "prepaid",
@@ -1296,9 +1325,12 @@ async def handle_customer_message(
                 ),
             )
 
-        # Correction 3: Any extra date, slot, address, or "but" is a correction -> update & ask again
+        # Incompatible cancellation affirmation or explicit RTO switch discards prior pending action
         conversation.state = "awaiting_info"
-        if pending_action and pending_action.get("action") == "reattempt":
+        if _is_rto_affirmation(text) or _RTO_RE.search(text):
+            _save_pending_action(conversation, None)
+            pending_action = None
+        elif pending_action and pending_action.get("action") == "reattempt":
             # Keep date_str as draft in case correction only provides a new slot
             pending_action = {
                 "action": "reattempt_draft",
@@ -1606,6 +1638,26 @@ async def handle_customer_message(
     if not is_safe_for_llm(customer_msg.redacted_text, conv_ctx):
         conversation.state = "awaiting_info"
         session.commit()
+        if (
+            _OFF_TOPIC_RE.search(text)
+            and not _DELIVERY_CONTEXT_RE.search(text)
+            and not has_addr_fields
+            and not in_address_draft
+        ):
+            return _save_agent_reply(
+                session,
+                conversation,
+                detected_lang,
+                _msg(
+                    detected_lang,
+                    {
+                        "en": f"I can help only with your {shipment.brand or 'Dellivery'} delivery ({shipment.awb}). Would you like to schedule a re-attempt (date & slot), update your address, switch to prepaid, or cancel (RTO)?",
+                        "hinglish": f"Main sirf aapke {shipment.brand or 'Dellivery'} order ({shipment.awb}) ki delivery mein madad kar sakta hoon. Kripya re-attempt date/slot, naya address, prepaid ya cancel option batayein.",
+                        "hi": f"मैं केवल आपके {shipment.brand or 'Dellivery'} ऑर्डर ({shipment.awb}) की डिलीवरी में सहायता कर सकता हूँ। कृपया री-अटेम्प्ट तिथि/समय, नया पता, प्रीपेड या रद्द विकल्प बताएं।",
+                        "ta": f"உங்கள் {shipment.brand or 'Dellivery'} ஆர்டர் ({shipment.awb}) டெலிவரிக்கு மட்டுமே உதவ முடியும். மறு முயற்சி தேதி/நேரம், புதிய முகவரி, ப்ரீபெய்ட் அல்லது ரத்து விருப்பத்தைத் தெரிவிக்கவும்.",
+                    },
+                ),
+            )
         return _save_agent_reply(
             session,
             conversation,

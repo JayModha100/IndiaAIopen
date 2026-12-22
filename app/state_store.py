@@ -5,8 +5,8 @@ import json
 from statistics import median
 from typing import Any
 
-from sqlalchemy import case, exists, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, case, exists, func, or_, select
+from sqlalchemy.orm import Session, aliased
 
 import app.config as config_module
 from app.ledger import WritebackEntry, compute_api_key_fingerprint
@@ -625,6 +625,85 @@ def _eligible_ops_conversation_filters(
     return filters
 
 
+def _web_conv_outcome_predicates(conv_model=Conversation) -> dict[str, Any]:
+    """SQL predicates attributing resolved/terminal outcomes strictly to web_chat conversations."""
+    has_writeback = exists().where(
+        TimelineEvent.conversation_id == conv_model.id,
+        TimelineEvent.event_type == "tms_writeback_succeeded",
+    )
+    meta_text = func.coalesce(TimelineEvent.metadata_json, "")
+    is_rto_meta = or_(
+        meta_text.contains('"action":"rto"'),
+        meta_text.contains('"action": "rto"'),
+        meta_text.contains("rto_marked"),
+    )
+    has_rescued_writeback = exists().where(
+        TimelineEvent.conversation_id == conv_model.id,
+        TimelineEvent.event_type == "tms_writeback_succeeded",
+        ~is_rto_meta,
+    )
+    has_rto_writeback = exists().where(
+        TimelineEvent.conversation_id == conv_model.id,
+        TimelineEvent.event_type == "tms_writeback_succeeded",
+        is_rto_meta,
+    )
+    return {
+        "rescued": and_(
+            conv_model.channel == "web_chat",
+            conv_model.state == "resolved",
+            or_(
+                has_rescued_writeback,
+                and_(~has_writeback, Shipment.status == "rescued"),
+            ),
+        ),
+        "rto_confirmed": and_(
+            conv_model.channel == "web_chat",
+            conv_model.state == "resolved",
+            or_(
+                has_rto_writeback,
+                and_(~has_writeback, Shipment.status == "rto_confirmed"),
+            ),
+        ),
+        "opted_out": and_(
+            conv_model.channel == "web_chat",
+            or_(conv_model.state == "opted_out", conv_model.opted_out.is_(True)),
+        ),
+        "escalated_ops": and_(
+            conv_model.channel == "web_chat",
+            conv_model.state == "escalated_ops",
+        ),
+        "closed_abusive": and_(
+            conv_model.channel == "web_chat",
+            conv_model.state == "closed_abusive",
+        ),
+    }
+
+
+def _shipment_outcome_predicates() -> dict[str, Any]:
+    """Attribute shipment status counts cleanly across pure web_chat and mixed-channel AWBs.
+
+    If an AWB has no eval conversation, Shipment.status is authoritative.
+    If an AWB has both web_chat and eval conversations, attribute outcomes strictly
+    from the web_chat conversation's own state/timeline so eval writes never leak.
+    """
+    has_non_web_chat = exists().where(
+        Conversation.awb == Shipment.awb,
+        Conversation.channel != "web_chat",
+    )
+    web_conv = aliased(Conversation)
+    conv_preds = _web_conv_outcome_predicates(web_conv)
+    return {
+        key: or_(
+            and_(~has_non_web_chat, Shipment.status == key),
+            and_(
+                has_non_web_chat,
+                exists().where(web_conv.awb == Shipment.awb, conv_pred),
+            ),
+        )
+        for key, conv_pred in conv_preds.items()
+    }
+
+
 def get_ops_metrics(
     session: Session,
     *,
@@ -633,29 +712,30 @@ def get_ops_metrics(
     """Compute M5 Ops Console metrics strictly in SQL over non-eval (web_chat) scope.
 
     - contacted: web_chat shipments with at least one agent message
-    - resolved: rescued + rto_confirmed + opted_out (rescued = recovery action written to TMS)
+    - resolved: rescued + rto_confirmed + opted_out (attributed to web_chat only)
     - median_time_to_resolve_seconds: median (resolved_at - shipment.attempted_at)
     """
     ship_filters = _eligible_ops_shipment_filters(tenant_fingerprint)
     conv_filters = _eligible_ops_conversation_filters(tenant_fingerprint)
+    out_preds = _shipment_outcome_predicates()
 
     counts_row = session.execute(
         select(
             func.count(Shipment.awb),
             func.coalesce(
-                func.sum(case((Shipment.status == "rescued", 1), else_=0)), 0
+                func.sum(case((out_preds["rescued"], 1), else_=0)), 0
             ),
             func.coalesce(
-                func.sum(case((Shipment.status == "rto_confirmed", 1), else_=0)), 0
+                func.sum(case((out_preds["rto_confirmed"], 1), else_=0)), 0
             ),
             func.coalesce(
-                func.sum(case((Shipment.status == "opted_out", 1), else_=0)), 0
+                func.sum(case((out_preds["opted_out"], 1), else_=0)), 0
             ),
             func.coalesce(
-                func.sum(case((Shipment.status == "escalated_ops", 1), else_=0)), 0
+                func.sum(case((out_preds["escalated_ops"], 1), else_=0)), 0
             ),
             func.coalesce(
-                func.sum(case((Shipment.status == "closed_abusive", 1), else_=0)), 0
+                func.sum(case((out_preds["closed_abusive"], 1), else_=0)), 0
             ),
         ).where(*ship_filters)
     ).one()
@@ -679,7 +759,7 @@ def get_ops_metrics(
     )
     rescued_pct = round((rescued / contacted) * 100.0, 1) if contacted > 0 else 0.0
 
-    # Fetch only scalar timestamps for resolved web_chat shipments to compute median
+    # Fetch only scalar timestamps for resolved web_chat conversations (never eval states)
     resolved_rows = session.execute(
         select(
             Conversation.awb,
@@ -690,7 +770,7 @@ def get_ops_metrics(
         .join(Shipment, Conversation.awb == Shipment.awb)
         .where(
             *conv_filters,
-            Shipment.status.in_(list(RESOLVED_SHIPMENT_STATUSES)),
+            Conversation.state.in_(("resolved", "opted_out")),
             Conversation.resolved_at.is_not(None),
         )
         .order_by(Conversation.resolved_at.desc())
@@ -822,22 +902,24 @@ def get_ops_breakdowns(
     """Compute live reason-code and language breakdowns in SQL (web_chat scope only)."""
     ship_filters = _eligible_ops_shipment_filters(tenant_fingerprint)
     conv_filters = _eligible_ops_conversation_filters(tenant_fingerprint)
+    out_preds = _shipment_outcome_predicates()
+    web_conv_preds = _web_conv_outcome_predicates(Conversation)
 
     reason_rows = session.execute(
         select(
             func.coalesce(Shipment.reason_code, "UNKNOWN"),
             func.count(Shipment.awb),
             func.coalesce(
-                func.sum(case((Shipment.status == "rescued", 1), else_=0)), 0
+                func.sum(case((out_preds["rescued"], 1), else_=0)), 0
             ),
             func.coalesce(
-                func.sum(case((Shipment.status == "rto_confirmed", 1), else_=0)), 0
+                func.sum(case((out_preds["rto_confirmed"], 1), else_=0)), 0
             ),
             func.coalesce(
-                func.sum(case((Shipment.status == "opted_out", 1), else_=0)), 0
+                func.sum(case((out_preds["opted_out"], 1), else_=0)), 0
             ),
             func.coalesce(
-                func.sum(case((Shipment.status == "escalated_ops", 1), else_=0)), 0
+                func.sum(case((out_preds["escalated_ops"], 1), else_=0)), 0
             ),
         )
         .where(*ship_filters)
@@ -900,7 +982,7 @@ def get_ops_breakdowns(
             func.coalesce(Conversation.language, "en"),
             func.count(Conversation.id),
             func.coalesce(
-                func.sum(case((Shipment.status == "rescued", 1), else_=0)), 0
+                func.sum(case((web_conv_preds["rescued"], 1), else_=0)), 0
             ),
             func.coalesce(
                 func.sum(case((Conversation.human_takeover.is_(True), 1), else_=0)), 0

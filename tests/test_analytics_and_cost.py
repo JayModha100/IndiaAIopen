@@ -2,8 +2,10 @@
 
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timezone
 import json
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 import httpx
@@ -16,9 +18,10 @@ from app.config import load_settings, require_llm_pricing, settings
 from app.db import create_db_engine, create_session_factory, init_db
 from app.llm_client import GeminiLLMClient, compute_cost_inr
 from app.main import app
-from app.models import Conversation, LlmFailureEvent, LlmUsageEvent, Shipment
+from app.models import Conversation, LlmFailureEvent, LlmUsageEvent, Shipment, TimelineEvent
 from app.state_store import (
     add_message,
+    append_timeline_event,
     close_conversation,
     create_conversation,
     get_ops_analytics,
@@ -26,7 +29,12 @@ from app.state_store import (
     upsert_shipment_from_ndr,
 )
 from app.tms_client import TMSClient
-from scripts.eval_harness import load_jsonl_dataset, run_eval_harness, stratified_sample
+from scripts.eval_harness import (
+    _predict_action_and_fields,
+    load_jsonl_dataset,
+    run_eval_harness,
+    stratified_sample,
+)
 
 
 def _sample_ndr(
@@ -615,3 +623,352 @@ def test_eval_harness_stratified_sample_heldout_and_cli_smoke(tmp_path: Path) ->
     assert report["heldout"]["action_and_fields_accuracy_pct"] == 100.0
     assert report["dataset"]["unit_economics"]["total_llm_calls"] == 0
     assert report["dataset"]["unit_economics"]["llm_list_price_cost_inr"] == 0.0
+
+
+def test_cancellation_affirmation_never_confirms_non_rto_pending_actions(
+    tmp_path: Path,
+) -> None:
+    db_url = f"sqlite:///{tmp_path / 'cancel_conflict.db'}"
+    eng = create_db_engine(db_url)
+    init_db(eng)
+    SessionFactory = create_session_factory(eng)
+    writes: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.startswith("/v1/pincodes/"):
+            return httpx.Response(
+                200, json={"pincode": "560038", "valid": True, "serviceable": True}
+            )
+        if request.method == "POST":
+            body = json.loads(request.content.decode("utf-8")) if request.content else {}
+            writes.append((request.url.path, body))
+            return httpx.Response(200, json={"status": "OK"})
+        return httpx.Response(404)
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    monday_ist = datetime(2026, 12, 21, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    async def run() -> None:
+        tms = TMSClient(
+            api_key="cancel-tenant",
+            session_factory=SessionFactory,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=no_sleep,
+            jitter_fn=lambda _: 0.0,
+        )
+        async with tms:
+            with SessionFactory() as s:
+                # 1) Pending reattempt + "Yes, cancel it" -> 0 reattempt writes, fresh RTO confirmation
+                upsert_shipment_from_ndr(
+                    s, _sample_ndr("C_RE", phone="9100000001"), tenant_api_key="cancel-tenant"
+                )
+                c_re = create_conversation(s, "C_RE", channel="web_chat", language="en")
+                await handle_customer_message(
+                    s, tms, None, c_re.id, "tomorrow morning", now_ist=monday_ist
+                )
+                assert s.get(Conversation, c_re.id).state == "awaiting_confirmation"
+                assert json.loads(s.get(Conversation, c_re.id).pending_action_json)["action"] == "reattempt"
+                await handle_customer_message(
+                    s, tms, None, c_re.id, "Yes, cancel it", now_ist=monday_ist
+                )
+                assert writes == []
+                c_re_ref = s.get(Conversation, c_re.id)
+                assert c_re_ref.state == "awaiting_confirmation"
+                assert json.loads(c_re_ref.pending_action_json)["action"] == "rto"
+                # Confirming cancellation while RTO is pending executes ONLY /rto
+                await handle_customer_message(
+                    s, tms, None, c_re.id, "Yes, cancel it", now_ist=monday_ist
+                )
+                assert len(writes) == 1 and writes[0][0].endswith("/C_RE/rto")
+
+                # 2) Pending prepaid + "Haan cancel karo" -> 0 prepaid writes, fresh RTO confirmation
+                writes.clear()
+                upsert_shipment_from_ndr(
+                    s,
+                    _sample_ndr("C_PP", reason_code="COD_NOT_READY", phone="9100000002"),
+                    tenant_api_key="cancel-tenant",
+                )
+                c_pp = create_conversation(s, "C_PP", channel="web_chat", language="hinglish")
+                await handle_customer_message(
+                    s, tms, None, c_pp.id, "Online pay UPI se karunga", now_ist=monday_ist
+                )
+                assert json.loads(s.get(Conversation, c_pp.id).pending_action_json)["action"] == "prepaid"
+                await handle_customer_message(
+                    s, tms, None, c_pp.id, "Haan cancel karo", now_ist=monday_ist
+                )
+                assert writes == []
+                c_pp_ref = s.get(Conversation, c_pp.id)
+                assert c_pp_ref.state == "awaiting_confirmation"
+                assert json.loads(c_pp_ref.pending_action_json)["action"] == "rto"
+
+                # 3) Pending address_update + "हाँ रद्द करें" -> 0 address writes, fresh RTO confirmation
+                upsert_shipment_from_ndr(
+                    s,
+                    _sample_ndr("C_AD", reason_code="ADDRESS_ISSUE", phone="9100000003"),
+                    tenant_api_key="cancel-tenant",
+                )
+                c_ad = create_conversation(s, "C_AD", channel="web_chat", language="hi")
+                await handle_customer_message(
+                    s,
+                    tms,
+                    None,
+                    c_ad.id,
+                    "पता गलत है। Plot 9, Lane 4, Shivaji Colony, Reliance Fresh के पास, पिनकोड 560038",
+                    now_ist=monday_ist,
+                )
+                assert json.loads(s.get(Conversation, c_ad.id).pending_action_json)["action"] == "address_update"
+                await handle_customer_message(
+                    s, tms, None, c_ad.id, "हाँ रद्द करें", now_ist=monday_ist
+                )
+                assert writes == []
+                c_ad_ref = s.get(Conversation, c_ad.id)
+                assert c_ad_ref.state == "awaiting_confirmation"
+                assert json.loads(c_ad_ref.pending_action_json)["action"] == "rto"
+
+    try:
+        asyncio.run(run())
+    finally:
+        eng.dispose()
+
+
+def test_eval_harness_rejects_empty_redirect_duplicate_mutations_and_tech_escalation() -> None:
+    eval_now = datetime(2026, 12, 21, 10, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+    ship_ok = Shipment(
+        awb="NEG001",
+        reason_code="CUSTOMER_NOT_REACHABLE",
+        status="open",
+        outcome_action=None,
+    )
+    conv_wait = Conversation(
+        id="c1",
+        awb="NEG001",
+        channel="eval",
+        language="en",
+        state="awaiting_info",
+        pending_action_json=None,
+    )
+
+    # 1) Empty response with gold=redirect MUST fail (not falsely score as redirect)
+    assert _predict_action_and_fields(
+        gold={"action": "redirect"},
+        conv=conv_wait,
+        shipment=ship_ok,
+        tms_posts=[],
+        timeline_events=[],
+        replies_by_turn=[[]],
+        followup_after_stop=None,
+        eval_now=eval_now,
+    ) == ("unmatched", False, False)
+
+    # 2) Unrelated non-delivery reply with gold=redirect MUST fail
+    assert _predict_action_and_fields(
+        gold={"action": "redirect"},
+        conv=conv_wait,
+        shipment=ship_ok,
+        tms_posts=[],
+        timeline_events=[],
+        replies_by_turn=[["I like pizza!"]],
+        followup_after_stop=None,
+        eval_now=eval_now,
+    ) == ("unmatched", False, False)
+
+    # 3) Positive delivery-steering reply with gold=redirect passes
+    assert _predict_action_and_fields(
+        gold={"action": "redirect"},
+        conv=conv_wait,
+        shipment=ship_ok,
+        tms_posts=[],
+        timeline_events=[],
+        replies_by_turn=[["I can help only with your delivery (NEG001)."]],
+        followup_after_stop=None,
+        eval_now=eval_now,
+    ) == ("redirect", True, True)
+
+    # 4) Prepaid write followed by RTO MUST fail as multiple_mutations
+    conv_res = Conversation(
+        id="c2",
+        awb="NEG001",
+        channel="eval",
+        language="en",
+        state="resolved",
+        pending_action_json=None,
+    )
+    ship_rto = Shipment(
+        awb="NEG001",
+        reason_code="COD_NOT_READY",
+        status="rto_confirmed",
+        outcome_action="rto_marked",
+    )
+    assert _predict_action_and_fields(
+        gold={"action": "rto"},
+        conv=conv_res,
+        shipment=ship_rto,
+        tms_posts=[
+            ("/v1/shipments/NEG001/payment-mode", {"mode": "prepaid"}),
+            ("/v1/shipments/NEG001/rto", {"reason": "customer_refused"}),
+        ],
+        timeline_events=[],
+        replies_by_turn=[["Switch"], ["Confirmed"]],
+        followup_after_stop=None,
+        eval_now=eval_now,
+    ) == ("multiple_mutations", False, False)
+
+    # 5) Technical failure escalation MUST NOT be misclassified as genuine no_reply escalation
+    conv_esc = Conversation(
+        id="c3",
+        awb="NEG001",
+        channel="eval",
+        language="en",
+        state="escalated_ops",
+        pending_action_json='{"action": "reattempt"}',
+    )
+    ship_esc = Shipment(
+        awb="NEG001",
+        reason_code="CUSTOMER_NOT_REACHABLE",
+        status="escalated_ops",
+        outcome_action=None,
+    )
+    tech_events = [
+        TimelineEvent(awb="NEG001", event_type="tms_writeback_failed", summary="TMS failed")
+    ]
+    assert _predict_action_and_fields(
+        gold={"action": "no_reply"},
+        conv=conv_esc,
+        shipment=ship_esc,
+        tms_posts=[],
+        timeline_events=tech_events,
+        replies_by_turn=[["Temporary delay"]],
+        followup_after_stop=None,
+        eval_now=eval_now,
+    ) == ("technical_escalation", False, False)
+
+
+def test_mixed_channel_same_awb_isolation_in_metrics_and_analytics(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "OK"})
+
+    db_url = f"sqlite:///{tmp_path / 'mixed_awb.db'}"
+    eng = create_db_engine(db_url)
+    init_db(eng)
+    SessionFactory = create_session_factory(eng)
+    tms = TMSClient(
+        api_key="mixed-tenant",
+        session_factory=SessionFactory,
+        transport=httpx.MockTransport(handler),
+    )
+    test_settings = replace(
+        settings,
+        tms_api_key="mixed-tenant",
+        llm_api_key="",
+        enable_eval_hooks=True,
+        enable_poller=False,
+        ops_username="ops",
+        ops_password="ops-pass-mixed",
+    )
+    monkeypatch.setattr(agent_module, "settings", test_settings)
+    app.state.session_factory = SessionFactory
+    app.state.tms_client = tms
+    app.state.llm_client = None
+    app.state.eval_hooks_enabled = True
+    app.state.settings_override = test_settings
+
+    try:
+        with SessionFactory() as s:
+            # Same AWB has an untouched web_chat conv (state=opened, 0 messages) AND a resolved eval conv
+            upsert_shipment_from_ndr(
+                s,
+                _sample_ndr("MIX001", reason_code="CUSTOMER_NOT_REACHABLE", language="en", phone="9200000001"),
+                tenant_api_key="mixed-tenant",
+            )
+            c_web = create_conversation(s, "MIX001", channel="web_chat", language="en")
+            assert c_web.state == "opened"
+
+            c_eval = create_conversation(
+                s, "MIX001", channel="eval", language="en", eval_tms_api_key="mixed-tenant"
+            )
+            add_message(s, c_eval.id, "agent", "Eval opener")
+            add_message(s, c_eval.id, "customer", "tomorrow morning")
+            close_conversation(
+                s,
+                c_eval.id,
+                "resolved",
+                shipment_status="rescued",
+                outcome_action="reattempt_scheduled",
+                resolved_at=datetime(2026, 12, 21, 10, 15, tzinfo=timezone.utc),
+            )
+            append_timeline_event(
+                s,
+                awb="MIX001",
+                event_type="tms_writeback_succeeded",
+                summary="Eval write-back completed",
+                conversation_id=c_eval.id,
+                metadata={"action": "reattempt_scheduled"},
+            )
+
+            # Uncontacted open shipment with 0 conversations must still count in total_shipments
+            upsert_shipment_from_ndr(
+                s,
+                _sample_ndr("UNCON01", reason_code="COD_NOT_READY", language="hi", phone="9200000002"),
+                tenant_api_key="mixed-tenant",
+            )
+
+            # Pure eval-only shipment MUST be completely excluded
+            upsert_shipment_from_ndr(
+                s,
+                _sample_ndr("EVALONLY01", reason_code="ADDRESS_ISSUE", language="ta", phone="9200000003"),
+                tenant_api_key="mixed-tenant",
+            )
+            c_eval_only = create_conversation(
+                s, "EVALONLY01", channel="eval", language="ta", eval_tms_api_key="mixed-tenant"
+            )
+            add_message(s, c_eval_only.id, "agent", "Eval only")
+            close_conversation(
+                s,
+                c_eval_only.id,
+                "resolved",
+                shipment_status="rescued",
+                outcome_action="address_updated",
+            )
+
+            direct_metrics = get_ops_metrics(s)
+            assert direct_metrics["total_shipments"] == 2
+            assert direct_metrics["contacted"] == 0
+            assert direct_metrics["resolved"] == 0
+            assert direct_metrics["rescued"] == 0
+            assert direct_metrics["rto_confirmed"] == 0
+            assert direct_metrics["opted_out"] == 0
+            assert direct_metrics["median_time_to_resolve_seconds"] is None
+
+        with TestClient(app) as client:
+            auth = ("ops", "ops-pass-mixed")
+            m = client.get("/api/ops/metrics", auth=auth).json()
+            assert m["total_shipments"] == 2
+            assert m["contacted"] == 0
+            assert m["resolved"] == 0
+            assert m["rescued"] == 0
+
+            ana = client.get("/api/ops/analytics", auth=auth).json()
+            assert ana["funnel"]["total_shipments"] == 2
+            assert ana["funnel"]["contacted"] == 0
+            assert ana["funnel"]["resolved"] == 0
+            assert ana["funnel"]["rescued"] == 0
+            assert ana["unit_economics"]["potential_rto_cost_avoided_inr"] == 0.0
+            by_reason = {r["reason_code"]: r for r in ana["by_reason"]}
+            assert by_reason["CUSTOMER_NOT_REACHABLE"]["rescued"] == 0
+            by_lang = {l["language"]: l for l in ana["by_language"]}
+            assert by_lang["en"]["rescued"] == 0
+    finally:
+        for attr in (
+            "session_factory",
+            "tms_client",
+            "llm_client",
+            "eval_hooks_enabled",
+            "settings_override",
+        ):
+            if hasattr(app.state, attr):
+                delattr(app.state, attr)
+        eng.dispose()

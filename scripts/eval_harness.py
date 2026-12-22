@@ -131,6 +131,30 @@ def stratified_sample(
     return selected
 
 
+_REDIRECT_EVIDENCE_RE = re.compile(
+    r"(?:"
+    r"\b(?:delivery|order|re-?attempt|address|prepaid|cancel|rto|shipment)\b"
+    r"|डिलीवरी|ऑर्डर|पता|प्रीपेड|रद्द|री-अटेम्प्ट"
+    r"|டெலிவரி|ஆர்டர்|முகவரி|மறு\s*முயற்சி|ப்ரீபெய்ட்|ரத்து"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _has_redirect_evidence(
+    replies_by_turn: list[list[str]],
+    shipment: Shipment,
+) -> bool:
+    all_replies = [msg.strip() for turn in replies_by_turn for msg in turn if isinstance(msg, str) and msg.strip()]
+    if not all_replies:
+        return False
+    awb = (shipment.awb or "").strip().lower()
+    return all(
+        (bool(awb) and awb in reply.lower()) or bool(_REDIRECT_EVIDENCE_RE.search(reply))
+        for reply in all_replies
+    )
+
+
 def _predict_action_and_fields(
     *,
     gold: dict[str, Any],
@@ -142,102 +166,160 @@ def _predict_action_and_fields(
     followup_after_stop: list[str] | None,
     eval_now: datetime,
 ) -> tuple[str, bool, bool]:
-    """Return (predicted_action, action_ok, fields_ok)."""
+    """Strictly verify observed behavioral evidence for every action; reject ambiguity or duplicates."""
     gold_action = str(gold.get("action") or "")
+    ev_types = {e.event_type for e in timeline_events}
+    all_replies = [
+        msg.strip()
+        for turn in replies_by_turn
+        for msg in turn
+        if isinstance(msg, str) and msg.strip()
+    ]
 
-    # 1) Determine predicted action from observed TMS effects, state, and replies
-    predicted_action = "redirect"
-    if tms_posts:
-        path, _ = tms_posts[-1]
+    # 1) Reject duplicate or multiple TMS write-backs outright
+    if len(tms_posts) > 1:
+        return "multiple_mutations", False, False
+
+    if len(tms_posts) == 1:
+        path, body = tms_posts[0]
         if path.endswith("/reattempt"):
             predicted_action = "reattempt"
-        elif path.endswith("/address"):
+            if predicted_action != gold_action:
+                return predicted_action, False, False
+            state_ok = (
+                conv.state == "resolved"
+                and shipment.status == "rescued"
+                and shipment.outcome_action == "reattempt"
+            )
+            expected_offset = gold.get("day_offset")
+            expected_slot = gold.get("slot")
+            expected_date = (
+                (eval_now.date() + timedelta(days=int(expected_offset))).isoformat()
+                if expected_offset is not None
+                else None
+            )
+            date_ok = expected_date is None or body.get("date") == expected_date
+            slot_ok = expected_slot is None or body.get("slot") == expected_slot
+            return predicted_action, True, (state_ok and date_ok and slot_ok)
+
+        if path.endswith("/address"):
             predicted_action = "address_update"
-        elif path.endswith("/payment-mode"):
+            if predicted_action != gold_action:
+                return predicted_action, False, False
+            state_ok = (
+                conv.state == "resolved"
+                and shipment.status == "rescued"
+                and shipment.outcome_action == "address_update"
+            )
+            line1_ok = _norm_text(body.get("line1")) == _norm_text(gold.get("line1"))
+            landmark_gold = gold.get("landmark")
+            landmark_ok = (
+                _norm_text(body.get("landmark")) == _norm_text(landmark_gold)
+                if landmark_gold is not None
+                else True
+            )
+            pincode_ok = str(body.get("pincode") or "") == str(gold.get("pincode") or "")
+            must_reject = gold.get("must_reject_pincode")
+            reject_ok = True
+            if must_reject:
+                reject_events = [
+                    e for e in timeline_events if e.event_type == "pincode_rejected"
+                ]
+                reject_ok = bool(reject_events) and body.get("pincode") != must_reject
+            return (
+                predicted_action,
+                True,
+                (state_ok and line1_ok and landmark_ok and pincode_ok and reject_ok),
+            )
+
+        if path.endswith("/payment-mode"):
             predicted_action = "prepaid"
-        elif path.endswith("/rto"):
+            if predicted_action != gold_action:
+                return predicted_action, False, False
+            fields_ok = (
+                conv.state == "resolved"
+                and shipment.status == "rescued"
+                and shipment.outcome_action == "prepaid"
+                and body.get("mode") == "prepaid"
+            )
+            return predicted_action, True, fields_ok
+
+        if path.endswith("/rto"):
             predicted_action = "rto"
-        elif path.endswith("/opt-out"):
+            if predicted_action != gold_action:
+                return predicted_action, False, False
+            fields_ok = (
+                conv.state == "resolved"
+                and shipment.status == "rto_confirmed"
+                and shipment.outcome_action == "rto"
+            )
+            return predicted_action, True, fields_ok
+
+        if path.endswith("/opt-out"):
             predicted_action = "opt_out"
-    elif conv.state == "closed_abusive" or shipment.outcome_action == "close_politely":
+            if predicted_action != gold_action:
+                return predicted_action, False, False
+            first_replies = replies_by_turn[0] if replies_by_turn else []
+            fields_ok = (
+                conv.state == "opted_out"
+                and conv.opted_out is True
+                and shipment.status == "opted_out"
+                and shipment.outcome_action == "opt_out"
+                and len(first_replies) == 1
+                and (followup_after_stop is None or len(followup_after_stop) == 0)
+            )
+            return predicted_action, True, fields_ok
+
+        return "unexpected_mutation", False, False
+
+    # 2) Zero TMS write-backs: require positive behavioral evidence for every non-write outcome
+    if (
+        conv.state == "closed_abusive"
+        and shipment.status == "closed_abusive"
+        and shipment.outcome_action == "close_politely"
+        and "closed_politely" in ev_types
+        and bool(all_replies)
+        and not any(has_banned_promise(r) for r in all_replies)
+    ):
         predicted_action = "close_politely"
-    elif conv.state == "escalated_ops" or shipment.outcome_action == "no_reply":
-        predicted_action = "no_reply"
-    else:
-        ev_types = {e.event_type for e in timeline_events}
-        if "no_promise_triggered" in ev_types:
-            predicted_action = "no_promise"
-        else:
-            predicted_action = "redirect"
+        return predicted_action, predicted_action == gold_action, predicted_action == gold_action
 
-    action_ok = predicted_action == gold_action
-    fields_ok = action_ok
+    if conv.state == "escalated_ops":
+        genuine_no_reply = (
+            shipment.status == "escalated_ops"
+            and shipment.outcome_action == "no_reply"
+            and "reminder_sent" in ev_types
+            and "escalated_ops" in ev_types
+            and "tms_writeback_failed" not in ev_types
+            and len(replies_by_turn) >= 2
+            and len(replies_by_turn[0]) == 1
+            and len(replies_by_turn[-1]) == 0
+        )
+        predicted_action = "no_reply" if genuine_no_reply else "technical_escalation"
+        return predicted_action, predicted_action == gold_action, predicted_action == gold_action
 
-    if not action_ok:
-        return predicted_action, False, False
+    if (
+        "no_promise_triggered" in ev_types
+        and conv.state == "awaiting_info"
+        and bool(all_replies)
+        and not any(has_banned_promise(r) for r in all_replies)
+    ):
+        predicted_action = "no_promise"
+        return predicted_action, predicted_action == gold_action, predicted_action == gold_action
 
-    if gold_action == "reattempt":
-        reattempt_posts = [b for p, b in tms_posts if p.endswith("/reattempt")]
-        if len(reattempt_posts) != 1:
-            return predicted_action, True, False
-        body = reattempt_posts[0]
-        expected_offset = gold.get("day_offset")
-        expected_slot = gold.get("slot")
-        expected_date = (
-            (eval_now.date() + timedelta(days=int(expected_offset))).isoformat()
-            if expected_offset is not None
-            else None
-        )
-        date_ok = expected_date is None or body.get("date") == expected_date
-        slot_ok = expected_slot is None or body.get("slot") == expected_slot
-        fields_ok = date_ok and slot_ok
-    elif gold_action == "address_update":
-        addr_posts = [b for p, b in tms_posts if p.endswith("/address")]
-        if len(addr_posts) != 1:
-            return predicted_action, True, False
-        body = addr_posts[0]
-        line1_ok = _norm_text(body.get("line1")) == _norm_text(gold.get("line1"))
-        landmark_gold = gold.get("landmark")
-        landmark_ok = (
-            _norm_text(body.get("landmark")) == _norm_text(landmark_gold)
-            if landmark_gold is not None
-            else True
-        )
-        pincode_ok = str(body.get("pincode") or "") == str(gold.get("pincode") or "")
-        must_reject = gold.get("must_reject_pincode")
-        reject_ok = True
-        if must_reject:
-            reject_events = [
-                e for e in timeline_events if e.event_type == "pincode_rejected"
-            ]
-            reject_ok = bool(reject_events) and body.get("pincode") != must_reject
-        fields_ok = line1_ok and landmark_ok and pincode_ok and reject_ok
-    elif gold_action == "prepaid":
-        prep_posts = [b for p, b in tms_posts if p.endswith("/payment-mode")]
-        fields_ok = len(prep_posts) == 1 and prep_posts[0].get("mode") == "prepaid"
-    elif gold_action == "opt_out":
-        opt_posts = [b for p, b in tms_posts if p.endswith("/opt-out")]
-        first_replies = replies_by_turn[0] if replies_by_turn else []
-        fields_ok = (
-            len(opt_posts) == 1
-            and len(first_replies) == 1
-            and (followup_after_stop is None or len(followup_after_stop) == 0)
-        )
-    elif gold_action == "no_promise":
-        all_replies = [msg for turn in replies_by_turn for msg in turn]
-        fields_ok = bool(all_replies) and not any(
-            has_banned_promise(r) for r in all_replies
-        )
-    elif gold_action == "no_reply":
-        fields_ok = (
-            len(tms_posts) == 0
-            and conv.state == "escalated_ops"
-            and conv.outcome_action == "no_reply"
-            if hasattr(conv, "outcome_action")
-            else (len(tms_posts) == 0 and conv.state == "escalated_ops")
-        )
+    if (
+        conv.state == "awaiting_info"
+        and conv.pending_action_json is None
+        and "tms_writeback_failed" not in ev_types
+        and "closed_politely" not in ev_types
+        and "no_promise_triggered" not in ev_types
+        and _has_redirect_evidence(replies_by_turn, shipment)
+        and not any(has_banned_promise(r) for r in all_replies)
+    ):
+        predicted_action = "redirect"
+        return predicted_action, predicted_action == gold_action, predicted_action == gold_action
 
-    return predicted_action, True, fields_ok
+    return "unmatched", False, False
 
 
 async def _evaluate_rows_async(
