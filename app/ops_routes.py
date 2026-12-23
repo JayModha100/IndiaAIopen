@@ -587,7 +587,7 @@ def get_ops_conversation_detail(
         shipment_payload = _serialize_shipment_safe(shipment)
         if conv.channel == "eval":
             shipment_payload = {k: shipment_payload[k] for k in (
-                "awb", "status", "outcome_action", "reason_code", "customer_phone",
+                "awb", "status", "outcome_action", "reason_code", "customer_phone", "payment_mode",
             )}
 
         def serialize_event(ev):

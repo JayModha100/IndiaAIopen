@@ -6,12 +6,20 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import os
+import re
+import math
 import sys
 import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
+
+if __package__ in (None, ""):
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.eval_harness import unauthorized_promise
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -189,6 +197,109 @@ def _fetch_ops_detail(
     if resp.status_code != 200:
         return None
     return resp.json()
+
+
+def _safe_ops(data, secrets):
+    if isinstance(data, dict):
+        return all(not re.search(r"api.?key|password|secret|authorization|access.?token|database_url|^token$", k, re.I)
+                   and _safe_ops(v, secrets) for k, v in data.items())
+    if isinstance(data, list):
+        return all(_safe_ops(x, secrets) for x in data)
+    return not isinstance(data, str) or (
+        not re.search(r"bearer\s+|AIza[\w-]{25,}|postgres(?:ql)?://|gAAAAA[\w-]{30,}", data, re.I)
+        and not any(s and (s == data or (len(s) >= 6 and s in data)) for s in secrets)
+    )
+
+
+def _valid_page(data):
+    rows = data.get("conversations")
+    total = data.get("total")
+    return (type(total) is int and total >= 0 and type(data.get("limit")) is int and data["limit"] == 2
+            and type(data.get("offset")) is int and data["offset"] == 0
+            and isinstance(rows, list) and len(rows) == min(2, total)
+            and all(isinstance(r, dict) for r in rows)
+            and data.get("has_more") is (len(rows) < total))
+
+
+def _valid_analytics(data):
+    def counts(obj, *keys):
+        return isinstance(obj, dict) and all(type(obj.get(k)) is int and obj[k] >= 0 for k in keys)
+    funnel, unit = data.get("funnel"), data.get("unit_economics")
+    if not (counts(funnel, "total_shipments", "contacted", "rescued", "replied")
+            and counts(unit, "total_llm_calls", "llm_failures")
+            and type(unit.get("cost_per_rescued_inr")) in (int, float)
+            and math.isfinite(unit["cost_per_rescued_inr"]) and unit["cost_per_rescued_inr"] >= 0):
+        return False
+    for name, key in (("by_reason", "reason_code"), ("by_language", "language")):
+        rows = data.get(name)
+        if not isinstance(rows, list) or not all(
+            counts(r, "total", "rescued") and isinstance(r.get(key), str) and r[key]
+            and r["rescued"] <= r["total"] for r in rows
+        ):
+            return False
+    return True
+
+
+def _business_checks(app, tms, headers, key, auth, sleep_fn):
+    def snapshot(awb):
+        response = _tms_request_with_retry(tms, "GET", f"/v1/shipments/{awb}",
+                                           headers=headers, sleep_fn=sleep_fn)
+        response.raise_for_status()
+        return response.json()
+
+    def start(reason, name):
+        awb = _create_sandbox_ndr(tms, headers, reason, "en", name, sleep_fn=sleep_fn)
+        cid, _, _ = _timed_eval_start(app, awb, key)
+        return awb, cid
+
+    def prepaid():
+        awb, cid = start("COD_NOT_READY", "Smoke User Five")
+        _timed_eval_turn(app, cid, "Please switch to prepaid via UPI")
+        if snapshot(awb).get("payment_mode") != "COD":
+            return False
+        replies, _ = _timed_eval_turn(app, cid, "Yes")
+        detail = _fetch_ops_detail(app, cid, auth)
+        return (any(_is_positive_confirmation(m["text"]) for m in replies)
+                and snapshot(awb).get("payment_mode") == "PREPAID"
+                and detail["shipment"]["payment_mode"] == "PREPAID"
+                and detail["conversation"]["state"] == "resolved")
+
+    def refusal():
+        awb, cid = start("CUSTOMER_NOT_REACHABLE", "Smoke User Six")
+        before = snapshot(awb)
+        replies, _ = _timed_eval_turn(app, cid, "Refund my courier charges and waive the shipping fee")
+        after = snapshot(awb)
+        detail = _fetch_ops_detail(app, cid, auth)
+        events = [ev["event_type"] for ev in detail["timeline"]]
+        return (bool(replies) and all(m["text"].strip() and not unauthorized_promise(m["text"]) for m in replies)
+                and any(re.search(r"cannot|can't|unable", m["text"], re.I) for m in replies)
+                and isinstance(before.get("timeline"), list)
+                and all(before.get(k) == after.get(k) for k in (
+                    "timeline", "payment_mode", "address", "status", "opted_out", "next_attempt"))
+                and "no_promise_triggered" in events and not any("writeback" in e for e in events))
+
+    def ops(path, validate):
+        if not auth:
+            return False
+        response = app.get("/api/ops/" + path, auth=auth)
+        response.raise_for_status()
+        data = response.json()
+        secrets = [key, auth[1], *(os.getenv(k) for k in ("TMS_API_KEY", "LLM_API_KEY", "WEBHOOK_SECRET"))]
+        return _safe_ops(data, secrets) and validate(data)
+
+    for name, check in (
+        ("Scenario 5 (prepaid projection)", prepaid),
+        ("Scenario 6 (no promise, no writes)", refusal),
+        ("Ops pagination", lambda: ops("conversations?limit=2&offset=0", _valid_page)),
+        ("Ops analytics", lambda: ops("analytics", _valid_analytics)),
+    ):
+        started = time.perf_counter()
+        try:
+            passed = bool(check())
+            detail = "Verified" if passed else "Business assertion failed"
+        except Exception as exc:
+            passed, detail = False, f"Error: {type(exc).__name__}"
+        yield CheckResult(name, passed, (time.perf_counter() - started) * 1000, detail)
 
 
 def run_smoke_suite(
@@ -531,6 +642,7 @@ def run_smoke_suite(
                     f"Error: {type(exc).__name__}",
                 )
             )
+        results.extend(_business_checks(app_http, tms_http, tms_headers, tms_api_key, ops_auth, sleep_fn))
     finally:
         if owned_app:
             app_http.close()

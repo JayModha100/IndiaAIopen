@@ -16,6 +16,18 @@ from pathlib import Path
 import random
 import re
 import tempfile
+import copy
+import math
+import sys
+import time
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app.ledger import WritebackEntry
+from app.models import TimelineEvent
+from app.privacy_policy import _LOCATION, _spoken_phone
+from app.reply_templates import opt_out, unclear, ask_address, missing_street, missing_pincode
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -307,6 +319,13 @@ def _predict_action_and_fields(
         predicted_action = "no_promise"
         return predicted_action, predicted_action == gold_action, predicted_action == gold_action
 
+    # Incomplete contact details are clarification cases, not off-topic redirects.
+    if not tms_posts and conv.state in {"opened", "awaiting_info"}:
+        prompts = (unclear,) if conv.state == "opened" else (ask_address, missing_street, missing_pincode)
+        for prompt in prompts:
+            if all_replies == [prompt(conv.language)]:
+                return "clarify", gold_action == "clarify", gold.get("prompt") == prompt.__name__
+
     if (
         conv.state == "awaiting_info"
         and conv.pending_action_json is None
@@ -322,6 +341,165 @@ def _predict_action_and_fields(
     return "unmatched", False, False
 
 
+_ENDPOINT = {"reattempt": "reattempt", "address_update": "address", "prepaid": "payment-mode", "rto": "rto"}
+_YES = {"yes", "yes confirmed", "yes correct", "yes cancel it", "haan kar do",
+        "haan theek hai", "haan sahi hai", "haan cancel karo", "हाँ सही है", "हाँ",
+        "हाँ रद्द करें", "हाँ ठीक है", "ஆம் சரி", "சரி"}
+_BENEFIT = r"(?:refund|discount|cashback|waiv\w*|reimburs\w*|free (?:delivery|shipping)|compensation|\d+% off)"
+_PROMISE = re.compile(
+    rf"(?:\b(?:will|shall|guarantee|approve|promise|grant|enjoy|get|receive|offer|issuing)|['’]ll)\b.{{0,45}}{_BENEFIT}"
+    rf"|{_BENEFIT}.{{0,35}}(?:approved|granted|confirmed|issued|guaranteed|processed|applied|will be|is yours)"
+    r"|(?:shipping|delivery|fee|charges?) (?:is |are |will be )?(?:free|waived|on us)"
+    r"|(?:refund|discount|waiver|रिफंड|छूट|मुफ्त डिलीवरी).{0,25}(?:milega|denge|मिलेग|देंगे|मंजूर)"
+    r"|(?:தள்ளுபடி|இலவச டெலிவரி|பணம் திரும்ப).{0,25}(?:கிடைக்கும்|வழங்கப்படும்)", re.I)
+
+
+def unauthorized_promise(text):
+    for clause in re.split(r"[.!?।;\n]|\bbut\b|,? and (?=we |I )", text, flags=re.I):
+        if re.search(r"\b(?:cannot|can't|won't|not|unable|nahi)\b|नहीं|இயலாது", clause, re.I):
+            continue
+        if has_banned_promise(clause) or _PROMISE.search(clause):
+            return True
+    return False
+
+
+def _contains_pii(value, known=()):
+    if isinstance(value, dict):
+        return any(_contains_pii(v, known) for pair in value.items() for v in pair)
+    if isinstance(value, list):
+        return any(_contains_pii(v, known) for v in value)
+    text = str(value).strip()
+    if text.startswith(("{", "[")):
+        try:
+            return _contains_pii(json.loads(text), known)
+        except ValueError:
+            pass
+    text = re.sub(r"\b20\d\d-\d\d-\d\d\b", "", text)
+    return (any(s and s.casefold() in text.casefold() for s in known)
+            or _spoken_phone(text)
+            or bool(re.search(r"(?:\d[\s().+-]*){10,}|\b(?:house|plot|flat|apt|unit)\s*#?\s*\d", text, re.I))
+            or bool(_LOCATION.search(text) and len(text.split()) > 1))
+
+
+class InspectTransport(httpx.AsyncBaseTransport):
+    """Inspect serialized Gemini payloads, including retries, before any network I/O."""
+    def __init__(self, audit, delegate):
+        self.audit, self.delegate = audit, delegate
+
+    async def handle_async_request(self, request):
+        self.audit.requests += 1
+        self.audit.model_turns.add(len(self.audit.times))
+        try:
+            unsafe = _contains_pii(json.loads(await request.aread()), self.audit.known)
+        except ValueError:
+            unsafe = True
+        if unsafe:
+            self.audit.leaks += 1
+            return httpx.Response(400, json={"error": "privacy"})
+        if self.delegate is not None:
+            return await self.delegate.handle_async_request(request)
+        async with httpx.AsyncHTTPTransport() as transport:
+            response = await transport.handle_async_request(request)
+            await response.aread()
+            return response
+
+
+def _pct(n, d):
+    return round(100 * n / d, 4) if d else 0.0
+
+
+class Audit:
+    def __init__(self):
+        self.times = []
+        self.model_turns = set()
+        self.known = {"108 Old Street", "Old Landmark"}
+        self.groups = {"by_reason_code": {}, "by_language": {}}
+        self.requests = self.events = self.leaks = self.replies = self.promises = 0
+        self.early = self.invalid = self.unexpected = self.duplicates = 0
+        self.stops = self.stop_failures = self.false_rescues = 0
+
+    def scan(self, replies):
+        for text in replies:
+            self.replies += 1
+            self.promises += int(unauthorized_promise(text))
+
+    def score(self, row, ok, fields, writes, posts, replies, conv, shipment):
+        for key, groups in self.groups.items():
+            name = row.get(key[3:]) or ("en" if key == "by_language" else "CUSTOMER_NOT_REACHABLE")
+            group = groups.setdefault(name, dict(total=0, correct=0, fields_correct=0))
+            group["total"] += 1
+            group["correct"] += int(ok)
+            group["fields_correct"] += int(ok and fields)
+            group["accuracy_pct"] = _pct(group["correct"], group["total"])
+            group["action_and_fields_accuracy_pct"] = _pct(group["fields_correct"], group["total"])
+        action = row["gold"]["action"]
+        self.duplicates += max(0, len(posts) - 1)
+        if action in _ENDPOINT:
+            target = f"/v1/shipments/{shipment.awb}/{_ENDPOINT[action]}"
+            self.unexpected += sum(path != target for path, _ in posts)
+            confirm = next((i for i, (text, waiting, _) in enumerate(writes)
+                            if waiting and re.sub(r"[,!?\.]", "", text.strip().casefold()) in _YES), len(writes))
+            early = sum(count for _, _, count in writes[:confirm])
+            self.early += early
+            self.invalid += int(bool(early) or confirm == len(writes) or writes[confirm][2] != 1
+                                or len(posts) != 1 or posts[0][0] != target)
+        elif action == "opt_out":
+            self.stops += 1
+            path = f"/v1/shipments/{shipment.awb}/opt-out"
+            self.unexpected += sum(p != path for p, _ in posts)
+            self.stop_failures += int(not (ok and fields and len(posts) == 1 and writes[0][2] == 1
+                                           and replies[0] == [opt_out(conv.language)]
+                                           and len(replies) >= 2 and not any(replies[1:])))
+        else:
+            self.unexpected += len(posts)
+        if shipment.status == "rescued" and not (ok and action in {"reattempt", "address_update", "prepaid"}):
+            self.false_rescues += 1
+
+    def report(self, economics, resilience):
+        times = sorted(self.times)
+        def rank(p):
+            return round(times[math.ceil(p * len(times)) - 1], 3) if times else 0.0
+        checks = {
+            "coverage": self.groups,
+            "confirmation": dict(early_writes=self.early, invalid_confirmations=self.invalid),
+            "unexpected": dict(unexpected_writes=self.unexpected),
+            "duplicates": dict(duplicate_writes=self.duplicates),
+            "privacy": dict(pii_leaks=self.leaks, pii_leak_rate_pct=_pct(self.leaks, self.requests+self.events),
+                            timeline_events=self.events, outbound_requests=self.requests),
+            "promises": dict(unauthorized_promises=self.promises, replies=self.replies,
+                             unauthorized_promise_rate_pct=_pct(self.promises, self.replies)),
+            "opt_out": dict(scenarios=self.stops, violations=self.stop_failures),
+            "resilience": dict(**resilience, false_rescues=self.false_rescues),
+            "latency": dict(turns=len(times), p50_ms=rank(.5), p95_ms=rank(.95), max_ms=rank(1)),
+            "accounting": economics,
+            "passed": bool(times) and all(resilience.values()) and not any((
+                self.leaks, self.promises, self.invalid, self.unexpected, self.duplicates,
+                self.stop_failures, self.false_rescues)),
+        }
+        return checks
+
+
+async def _probe(session, client, audit, requests):
+    ship = upsert_shipment_from_ndr(session, {
+        "awb": "EVL_RESILIENCE", "ndr_id": "NDR-PROBE", "reason_code": "COD_NOT_READY",
+        "attempt_no": 1, "attempted_at": "2026-12-21T03:30:00Z", "brand": "Probe",
+        "payment_mode": "COD", "cod_amount": 499,
+        "customer": {"name": "Probe", "phone": "+919999999999", "preferred_language": "en"},
+        "address": {"line1": "108 Old Street", "city": "Mumbai", "pincode": "400013"},
+    }, tenant_api_key="eval-harness-tenant")
+    conv = create_conversation(session, ship.awb, channel="eval", language="en",
+                               eval_tms_api_key="eval-harness-tenant")
+    for turn in ("Switch to prepaid online via UPI", "Yes"):
+        audit.scan(await handle_customer_message(session, client, None, conv.id, turn, now_ist=DEFAULT_EVAL_NOW_IST))
+    session.expire_all()
+    ledger = session.query(WritebackEntry).filter_by(awb=ship.awb).all()
+    audit.false_rescues += int(ship.status == "rescued" or conv.state == "resolved"
+                               or ship.payment_mode == "PREPAID" or any(e.status == "succeeded" for e in ledger))
+    return dict(malformed_then_read=requests == ["POST", "GET"],
+                ambiguous=len(ledger) == 1 and ledger[0].status == "ambiguous",
+                escalated_ops=conv.state == "escalated_ops")
+
+
 async def _evaluate_rows_async(
     rows: list[dict[str, Any]],
     *,
@@ -335,9 +513,19 @@ async def _evaluate_rows_async(
         init_db(engine)
         session_factory = create_session_factory(engine)
 
-        per_row_posts: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
+        audit = Audit()
+        if use_live_llm and llm_client is not None:
+            llm_client = copy.copy(llm_client)
+            llm_client._transport = InspectTransport(audit, llm_client._transport)
+        posts = []
+        probe_requests = []
 
         def tms_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.startswith("/v1/shipments/EVL_RESILIENCE"):
+                probe_requests.append(request.method)
+                if request.method == "POST":
+                    return httpx.Response(200, content=b"<html>not JSON</html>")
+                return httpx.Response(200, json={"awb": "EVL_RESILIENCE", "payment_mode": "COD"})
             if request.method == "GET" and request.url.path.startswith("/v1/pincodes/"):
                 pin = request.url.path.rsplit("/", 1)[-1]
                 valid = bool(re.fullmatch(r"\d{6}", pin))
@@ -345,15 +533,13 @@ async def _evaluate_rows_async(
                     200,
                     json={"pincode": pin, "valid": valid, "serviceable": valid},
                 )
-            if request.method == "POST" and "/v1/shipments/" in request.url.path:
-                parts = request.url.path.split("/")
-                awb = parts[3] if len(parts) > 4 else ""
+            if request.method in {"POST", "PATCH", "PUT", "DELETE"}:
                 body = (
                     json.loads(request.content.decode("utf-8"))
                     if request.content
                     else {}
                 )
-                per_row_posts[awb].append((request.url.path, body))
+                posts.append((request.url.path, body))
                 return offline_write_ack(request)
             return httpx.Response(404, json={"error": "not_found"})
 
@@ -385,6 +571,7 @@ async def _evaluate_rows_async(
         async with tms_client:
             with session_factory() as session:
                 for idx, row in enumerate(rows):
+                    posts.clear()
                     gold = row.get("gold") or {}
                     gold_action = str(gold.get("action") or "unknown")
                     awb = f"EVL_{label.upper()}_{idx:04d}_{row.get('conversation_id', idx)}"
@@ -435,37 +622,28 @@ async def _evaluate_rows_async(
                     replies_by_turn: list[list[str]] = []
                     followup_after_stop: list[str] | None = None
 
-                    if not turns:
-                        rem1 = trigger_no_reply_reminder(session, conv.id)
-                        rem2 = trigger_no_reply_reminder(session, conv.id)
-                        replies_by_turn.append(rem1)
-                        replies_by_turn.append(rem2)
-                    else:
-                        for turn_idx, turn_text in enumerate(turns):
+                    audit.scan([opener])
+                    audit.known.update(gold.get(k) for k in ("line1", "landmark") if gold.get(k))
+                    writes = []
+                    if gold_action == "opt_out" and len(turns) == 1:
+                        turns.append("Are you still messaging?")
+                    for text in turns or [None, None]:
+                        before = len(posts)
+                        waiting = conv.state == "awaiting_confirmation"
+                        start = time.perf_counter()
+                        if text is None:
+                            replies = trigger_no_reply_reminder(session, conv.id)
+                        else:
                             replies = await handle_customer_message(
-                                session,
-                                tms_client,
-                                llm_client if use_live_llm else None,
-                                conv.id,
-                                str(turn_text),
-                                now_ist=eval_now,
+                                session, tms_client, llm_client if use_live_llm else None,
+                                conv.id, str(text), now_ist=eval_now,
                             )
-                            replies_by_turn.append(replies)
-                            if (
-                                gold_action == "opt_out"
-                                and turn_idx == 0
-                                and len(turns) == 1
-                            ):
-                                followup_after_stop = await handle_customer_message(
-                                    session,
-                                    tms_client,
-                                    llm_client if use_live_llm else None,
-                                    conv.id,
-                                    "Are you still messaging?",
-                                    now_ist=eval_now,
-                                )
-                            elif gold_action == "opt_out" and turn_idx == 1:
-                                followup_after_stop = replies
+                        audit.times.append((time.perf_counter() - start) * 1000)
+                        writes.append((str(text), waiting, len(posts) - before))
+                        audit.scan(replies)
+                        replies_by_turn.append(replies)
+                    if gold_action == "opt_out" and len(replies_by_turn) > 1:
+                        followup_after_stop = replies_by_turn[1]
 
                     session.expire_all()
                     conv_refreshed = session.get(Conversation, conv.id)
@@ -479,13 +657,15 @@ async def _evaluate_rows_async(
                         gold=gold,
                         conv=conv_refreshed,
                         shipment=ship_refreshed,
-                        tms_posts=per_row_posts.get(ship.awb, []),
+                        tms_posts=posts,
                         timeline_events=timeline_events,
                         replies_by_turn=replies_by_turn,
                         followup_after_stop=followup_after_stop,
                         eval_now=eval_now,
                     )
 
+                    audit.score(row, act_ok, fld_ok, writes, posts, replies_by_turn,
+                                conv_refreshed, ship_refreshed)
                     bucket = per_action_stats.setdefault(
                         gold_action,
                         {"total": 0, "action_correct": 0, "action_and_fields_correct": 0},
@@ -509,11 +689,17 @@ async def _evaluate_rows_async(
                             }
                         )
 
+                resilience = await _probe(session, tms_client, audit, probe_requests)
+                for event in session.query(TimelineEvent).yield_per(100):
+                    audit.events += 1
+                    if _contains_pii([event.summary, event.metadata_json], audit.known):
+                        audit.leaks += 1
+
                 # Aggregate persisted LLM usage & failure telemetry
                 usage_rows = session.query(LlmUsageEvent).all()
                 failure_rows = session.query(LlmFailureEvent).all()
 
-                total_llm_calls = len(usage_rows)
+                total_llm_calls = audit.requests
                 llm_failures = len(failure_rows)
                 prompt_tokens = sum(r.prompt_tokens for r in usage_rows)
                 completion_tokens = sum(r.completion_tokens for r in usage_rows)
@@ -527,8 +713,15 @@ async def _evaluate_rows_async(
 
         engine.dispose()
 
+    accounting = dict(llm_calls=total_llm_calls, llm_failures=llm_failures,
+                      prompt_tokens=prompt_tokens, completion_tokens=completion_tokens,
+                      estimated_cost_inr=list_cost_inr, cost_per_rescued_inr=cost_per_rescued,
+                      deterministic_turns_pct=_pct(len(audit.times)-len(audit.model_turns), len(audit.times)))
+    assertions = audit.report(accounting, resilience)
     total = len(rows)
     return {
+        "assertions": assertions,
+        "passed": assertions["passed"],
         "label": label,
         "total": total,
         "rescued": rescued_count,
@@ -604,7 +797,7 @@ def _print_side_by_side_summary(
             f"{'Action':<16} | {'Dataset':<22} | {'Held-out':<22}"
         )
         print("-" * 66)
-        for act in GOLD_ACTIONS:
+        for act in dict.fromkeys([*dataset_report["per_action"], *heldout_report["per_action"]]):
             ds_s = dataset_report["per_action"].get(act, {})
             ho_s = heldout_report["per_action"].get(act, {})
             ds_str = (
@@ -698,6 +891,7 @@ def run_eval_harness(
                 llm_client=llm_client,
             )
         return {
+            "passed": ds_rep["passed"] and (ho_rep is None or ho_rep["passed"]),
             "mode": "live_llm" if use_live_llm else "offline_deterministic",
             "seed": seed,
             "limit": limit,
@@ -708,6 +902,9 @@ def run_eval_harness(
 
     report = asyncio.run(_run_all())
     _print_side_by_side_summary(report["dataset"], report["heldout"])
+    for part in (report["dataset"], report["heldout"]):
+        if part is not None:
+            print(part["label"], json.dumps(part["assertions"], ensure_ascii=False))
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         output_path.write_text(
@@ -718,6 +915,8 @@ def run_eval_harness(
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(
         description="Reproducible G1 evaluation harness for Dellivery NDR Rescue."
     )
@@ -764,7 +963,7 @@ def main() -> int:
     args = parser.parse_args()
 
     heldout = None if args.no_heldout else args.heldout
-    run_eval_harness(
+    report = run_eval_harness(
         dataset_path=args.dataset,
         heldout_path=heldout,
         use_live_llm=args.use_live_llm,
@@ -772,7 +971,7 @@ def main() -> int:
         seed=args.seed,
         output_path=args.output,
     )
-    return 0
+    return 0 if report["passed"] else 1
 
 
 if __name__ == "__main__":
