@@ -658,15 +658,26 @@ def run_smoke_suite(
 
         # Scenario 4: STOP opt-out (1 confirmation reply + TMS opt-out + suppressed follow-up)
         try:
+            # The sandbox reuses a single phone per tenant. Isolate STOP so that
+            # later independent scenarios never contact an opted-out customer.
+            stop_tenant = _tms_request_with_retry(
+                tms_http, "POST", "/v1/sandbox/tenants",
+                json_body={"name": f"smoke-stop-{int(time.time())}"}, sleep_fn=sleep_fn,
+            )
+            stop_tenant.raise_for_status()
+            stop_key = stop_tenant.json()["api_key"]
+            if not isinstance(stop_key, str) or not stop_key.strip() or stop_key.strip() == tms_api_key.strip():
+                raise ValueError("STOP requires a distinct sandbox tenant")
+            stop_headers = {"Authorization": f"Bearer {stop_key}"}
             awb4 = _create_sandbox_ndr(
                 tms_http,
-                tms_headers,
+                stop_headers,
                 "CUSTOMER_NOT_REACHABLE",
                 "en",
                 "Smoke User Four",
                 sleep_fn=sleep_fn,
             )
-            conv4, _, ms0 = _timed_eval_start(app_http, awb4, tms_api_key)
+            conv4, _, ms0 = _timed_eval_start(app_http, awb4, stop_key)
             print(f"  Scenario 4 opener ({ms0:.1f} ms)")
             msgs1, ms1 = _timed_eval_turn(app_http, conv4, "STOP")
             print(f"  Scenario 4 turn 1 STOP ({ms1:.1f} ms)")
@@ -677,7 +688,7 @@ def run_smoke_suite(
                 tms_http,
                 "GET",
                 f"/v1/shipments/{awb4}",
-                headers=tms_headers,
+                headers=stop_headers,
                 sleep_fn=sleep_fn,
             )
             s4_tms.raise_for_status()

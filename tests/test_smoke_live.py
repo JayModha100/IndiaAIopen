@@ -1,5 +1,6 @@
 """Offline regression tests for scripts/smoke_live.py safety, Retry-After, and false positives."""
 
+import json
 import sys
 
 import httpx
@@ -79,7 +80,8 @@ def test_stop_verification_rejects_missing_messages_truthy_strings_and_ambiguous
     # End-to-end Scenario 4 must FAIL when messages key is missing or opted_out is a truthy string
     def tms_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/sandbox/tenants":
-            return httpx.Response(200, json={"api_key": "k-test"})
+            key = "k-stop" if "smoke-stop-" in json.loads(request.content)["name"] else "k-test"
+            return httpx.Response(200, json={"api_key": key})
         if request.url.path == "/v1/sandbox/ndr":
             return httpx.Response(200, json={"awb": "SMKSTOP1"})
         if request.url.path.startswith("/v1/shipments/"):
@@ -135,7 +137,10 @@ def test_stop_verification_rejects_missing_messages_truthy_strings_and_ambiguous
 
     with (
         httpx.Client(base_url="https://app.example", transport=httpx.MockTransport(zero_stop_handler)) as app_c2,
-        httpx.Client(base_url="https://tms.example", transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"awb": "SMKSTOP1", "opted_out": True, "api_key": "k-test"}))) as tms_c2,
+        httpx.Client(base_url="https://tms.example", transport=httpx.MockTransport(
+            lambda r: tms_handler(r) if r.method == "POST" else httpx.Response(
+                200, json={"awb": "SMKSTOP1", "opted_out": True}
+            ))) as tms_c2,
     ):
         res_zero = run_smoke_suite(
             "https://app.example",
@@ -147,19 +152,24 @@ def test_stop_verification_rejects_missing_messages_truthy_strings_and_ambiguous
     assert next(r for r in res_zero if r.name == "Scenario 4 (STOP opt-out)").passed is False
 
 
-def test_smoke_suite_rejects_false_positive_confirmation_and_sanitizes_output(capsys) -> None:
+@pytest.mark.parametrize("reused_key", [False, True])
+def test_smoke_suite_rejects_false_positive_confirmation_and_sanitizes_output(capsys, reused_key) -> None:
     secret_key = "dk_live_supersecret_tenant_key_987654"
     secret_phone = "+919988776655"
     secret_note = "INTERNAL_SECRET_DETAIL_DO_NOT_PRINT"
 
     awb_counter = {"n": 0}
+    stop_key = secret_key if reused_key else "sandbox-stop-only"
+    ndr_keys, start_keys, stop_reads, stop_turns = {}, {}, [], []
     valid_date = _next_valid_non_sunday_date()
 
     def tms_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/sandbox/tenants":
-            return httpx.Response(200, json={"api_key": secret_key})
+            name = json.loads(request.content)["name"]
+            return httpx.Response(200, json={"api_key": stop_key if name.startswith("smoke-stop-") else secret_key})
         if request.url.path == "/v1/sandbox/ndr":
             awb_counter["n"] += 1
+            ndr_keys[f"SMK{awb_counter['n']:03d}"] = request.headers["Authorization"]
             return httpx.Response(200, json={"awb": f"SMK{awb_counter['n']:03d}"})
         if request.url.path.startswith("/v1/shipments/"):
             awb = request.url.path.rsplit("/", 1)[-1]
@@ -187,6 +197,7 @@ def test_smoke_suite_rejects_false_positive_confirmation_and_sanitizes_output(ca
                     },
                 )
             if awb == "SMK004":
+                stop_reads.append(request.headers["Authorization"])
                 return httpx.Response(200, json={"awb": awb, "opted_out": True})
         return httpx.Response(404, json={})
 
@@ -206,9 +217,12 @@ def test_smoke_suite_rejects_false_positive_confirmation_and_sanitizes_output(ca
             import json as _json
 
             awb = _json.loads(request.content)["awb"]
+            start_keys[awb] = _json.loads(request.content)["tms_api_key"]
             return httpx.Response(200, json={"conversation_id": f"conv-{awb}", "messages": [{"text": "Hi"}]})
         if path.startswith("/api/eval/conversations/") and path.endswith("/messages"):
             conv_id = path.split("/")[4]
+            if json.loads(request.content)["text"] == "STOP":
+                stop_turns.append(conv_id)
             turn_counts[conv_id] = turn_counts.get(conv_id, 0) + 1
             n = turn_counts[conv_id]
             if conv_id == "conv-SMK001":
@@ -276,7 +290,18 @@ def test_smoke_suite_rejects_false_positive_confirmation_and_sanitizes_output(ca
     assert by_name["Scenario 1 (EN reattempt + repeat yes)"].passed is False
     assert by_name["Scenario 2 (Hinglish address_update)"].passed is True
     assert by_name["Scenario 3 (Hindi free-text Gemini llm_used)"].passed is False
+    if reused_key:
+        assert not by_name["Scenario 4 (STOP opt-out)"].passed
+        assert not stop_turns and len(ndr_keys) == 6
+        assert secret_key not in combined_output
+        return
     assert by_name["Scenario 4 (STOP opt-out)"].passed is True
+    expected = {f"SMK{i:03d}": stop_key if i == 4 else secret_key for i in range(1, 8)}
+    assert start_keys == expected
+    assert ndr_keys == {awb: f"Bearer {key}" for awb, key in expected.items()}
+    assert stop_reads == [f"Bearer {stop_key}"]
+    assert stop_turns == ["conv-SMK004"]
+    assert stop_key not in combined_output
 
     # No partial tenant key, raw exception text, or extra nested next_attempt fields leaked
     assert secret_key not in combined_output
