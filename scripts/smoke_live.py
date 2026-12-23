@@ -14,12 +14,15 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 import httpx
+from sqlalchemy import text
 
 if __package__ in (None, ""):
     from pathlib import Path
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from scripts.eval_harness import unauthorized_promise
+from app.db import create_db_engine, normalize_database_url
+from app.tms_contracts import verify_write_outcome
 
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -302,17 +305,111 @@ def _business_checks(app, tms, headers, key, auth, sleep_fn):
         yield CheckResult(name, passed, (time.perf_counter() - started) * 1000, detail)
 
 
+def _ops_auth():
+    user, password = os.getenv("OPS_USERNAME"), os.getenv("OPS_PASSWORD")
+    if not user or not password:
+        raise ValueError("Missing OPS_USERNAME/OPS_PASSWORD")
+    return user, password
+
+
+def _usage_row(conn, awb):
+    """A fresh smoke AWB must identify one eval conversation and one usage record."""
+    return conn.execute(text("""
+        SELECT c.id AS conversation_id, u.prompt_tokens, u.completion_tokens,
+               u.total_tokens, u.cost_inr, e.id AS event_id
+          FROM conversations c
+          JOIN llm_usage_events u ON u.conversation_id = c.id AND u.awb = c.awb
+                                  AND u.tenant_key_hash = c.tenant_fingerprint
+          JOIN timeline_events e ON e.conversation_id = c.id AND e.awb = c.awb
+                                 AND e.event_type = 'llm_used'
+         WHERE c.awb = :awb AND c.channel = 'eval'
+    """), {"awb": awb}).mappings().one()
+
+
+def _read_usage(awb):
+    url = normalize_database_url(os.environ["DATABASE_URL"])
+    if not url.startswith("postgresql+psycopg://"):
+        raise ValueError("A PostgreSQL DATABASE_URL is required")
+    engine = create_db_engine(url)
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+            return _usage_row(conn, awb)
+    finally:
+        engine.dispose()
+
+
+def _verify_gemini(app, auth, awb, expected_id=None):
+    """Re-read the smoke conversation via Ops and correlate the exact persisted event."""
+    row = _read_usage(awb)
+    cid = row["conversation_id"]
+    if expected_id is not None and cid != expected_id:
+        raise ValueError("Conversation mismatch")
+    detail = _fetch_ops_detail(app, cid, auth)
+    conv = detail["conversation"]
+    if (conv["id"] != cid or conv["awb"] != awb or conv["channel"] != "eval"
+            or detail["shipment"]["awb"] != awb):
+        raise ValueError("Ops mismatch")
+    events = [ev for ev in detail["timeline"] if ev["id"] == row["event_id"]
+              and ev["event_type"] == "llm_used" and ev["conversation_id"] == cid and ev["awb"] == awb]
+    if len(events) != 1 or events[0]["metadata"].get("llm_used") is not True:
+        raise ValueError("Missing persisted Gemini marker")
+    meta = events[0]["metadata"]
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        if type(meta.get(key)) is not int or meta[key] <= 0 or meta[key] != row[key]:
+            raise ValueError("Invalid token evidence")
+    cost = meta.get("cost_inr")
+    if (type(cost) not in (float, int) or not math.isfinite(cost) or cost <= 0
+            or not math.isclose(cost, row["cost_inr"], rel_tol=1e-6)):
+        raise ValueError("Missing or inconsistent list-price cost")
+    return (f"awb={awb} conversation_id={cid} timeline_id={row['event_id']} "
+            f"prompt_tokens={meta['prompt_tokens']} completion_tokens={meta['completion_tokens']} "
+            f"persisted_list_cost_inr={cost}")
+
+
+def _rto_check(app, tms, headers, key, auth, sleep_fn):
+    started = time.perf_counter()
+    name = "Scenario 7 (RTO write-back)"
+    try:
+        awb = _create_sandbox_ndr(tms, headers, "CUSTOMER_REFUSED", "en", "Smoke User Seven",
+                                  sleep_fn=sleep_fn)
+        cid, _, _ = _timed_eval_start(app, awb, key)
+        _timed_eval_turn(app, cid, "I do not want this order. Please cancel and return it.")
+
+        def snapshot():
+            response = _tms_request_with_retry(tms, "GET", f"/v1/shipments/{awb}",
+                                               headers=headers, sleep_fn=sleep_fn)
+            response.raise_for_status()
+            return response.json()
+
+        before = snapshot()
+        if (not isinstance(before, dict) or before.get("awb") != awb
+                or verify_write_outcome("rto", awb, {}, before)):
+            raise ValueError("Missing or already returned shipment")
+        replies, _ = _timed_eval_turn(app, cid, "Yes, cancel it")
+        after = snapshot()
+        ops = _fetch_ops_detail(app, cid, auth)
+        ship = ops["shipment"]
+        passed = (any(_is_positive_confirmation(m["text"]) for m in replies)
+                  and after.get("awb") == awb and verify_write_outcome("rto", awb, {}, after)
+                  and ops["conversation"]["id"] == cid and ops["conversation"]["state"] == "resolved"
+                  and ship["awb"] == awb and ship["status"] == "rto_confirmed"
+                  and ship["outcome_action"] == "rto")
+        return CheckResult(name, passed, (time.perf_counter() - started) * 1000, f"awb={awb}")
+    except Exception as exc:
+        return CheckResult(name, False, None, f"Error: {type(exc).__name__}")
+
+
 def run_smoke_suite(
     base_url: str,
     *,
     tms_base_url: str,
-    ops_user: str | None = None,
-    ops_pass: str | None = None,
     timeout: float = 30.0,
     app_client: httpx.Client | None = None,
     tms_client: httpx.Client | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[CheckResult]:
+    ops_auth = _ops_auth()
     results: list[CheckResult] = []
     clean_base = base_url.rstrip("/")
     clean_tms = tms_base_url.rstrip("/")
@@ -359,27 +456,16 @@ def run_smoke_suite(
             )
         )
 
-        ops_auth = (ops_user, ops_pass) if ops_user and ops_pass else None
-        if ops_auth is not None:
-            t0 = time.perf_counter()
-            r_root_auth = app_http.get("/", auth=ops_auth)
-            results.append(
-                CheckResult(
-                    "GET / (Ops Basic auth)",
-                    r_root_auth.status_code == 200,
-                    (time.perf_counter() - t0) * 1000.0,
-                    f"HTTP {r_root_auth.status_code}",
-                )
+        t0 = time.perf_counter()
+        r_root_auth = app_http.get("/", auth=ops_auth)
+        results.append(
+            CheckResult(
+                "GET / (Ops Basic auth)",
+                r_root_auth.status_code == 200,
+                (time.perf_counter() - t0) * 1000.0,
+                f"HTTP {r_root_auth.status_code}",
             )
-        else:
-            results.append(
-                CheckResult(
-                    "GET / (Ops Basic auth)",
-                    False,
-                    None,
-                    "Missing OPS_USERNAME/OPS_PASSWORD env vars",
-                )
-            )
+        )
 
         # 2. Ephemeral TMS tenant creation (never print key prefix/suffix)
         t_resp = _tms_request_with_retry(
@@ -550,36 +636,14 @@ def run_smoke_suite(
             )
             print(f"  Scenario 3 turn 1 free-text Hindi ({ms1:.1f} ms)")
 
-            llm_marker_found = False
-            timeline_detail = "ops auth missing"
-            detail3 = _fetch_ops_detail(app_http, conv3, ops_auth)
-            if detail3 is not None:
-                tl = detail3.get("timeline") or []
-                llm_events = [
-                    ev
-                    for ev in tl
-                    if ev.get("event_type") == "llm_used"
-                    and isinstance(ev.get("metadata"), dict)
-                    and ev["metadata"].get("llm_used") is True
-                ]
-                llm_marker_found = len(llm_events) >= 1
-                meta0 = (llm_events[0].get("metadata") or {}) if llm_events else {}
-                tok_part = (
-                    f" tokens={meta0.get('total_tokens')} cost_inr={meta0.get('cost_inr')}"
-                    if "total_tokens" in meta0
-                    else ""
-                )
-                timeline_detail = (
-                    f"llm_used_events={len(llm_events)} reply_len={len(msgs1[0]['text']) if msgs1 else 0}{tok_part}"
-                )
-
-            ok3 = bool(msgs1) and llm_marker_found
+            timeline_detail = _verify_gemini(app_http, ops_auth, awb3, conv3)
+            ok3 = bool(msgs1 and msgs1[0]["text"].strip())
             results.append(
                 CheckResult(
                     "Scenario 3 (Hindi free-text Gemini llm_used)",
                     ok3,
                     ms0 + ms1,
-                    f"awb={awb3} {timeline_detail}",
+                    timeline_detail,
                 )
             )
         except Exception as exc:
@@ -643,6 +707,7 @@ def run_smoke_suite(
                 )
             )
         results.extend(_business_checks(app_http, tms_http, tms_headers, tms_api_key, ops_auth, sleep_fn))
+        results.append(_rto_check(app_http, tms_http, tms_headers, tms_api_key, ops_auth, sleep_fn))
     finally:
         if owned_app:
             app_http.close()
@@ -673,18 +738,27 @@ def main() -> int:
         default="https://d2fx6o52qv8n2b.cloudfront.net",
         help="TMS sandbox base URL.",
     )
-    parser.add_argument("--ops-user", default=os.getenv("OPS_USERNAME", ""))
+    parser.add_argument("--verify-awb", help="Read only: verify the prior Scenario 3 AWB via Ops and PostgreSQL.")
     parser.add_argument("--timeout", type=float, default=30.0)
     args = parser.parse_args()
 
-    ops_pass = os.getenv("OPS_PASSWORD", "") or None
-    ops_user = args.ops_user or None
+    if not os.getenv("OPS_USERNAME") or not os.getenv("OPS_PASSWORD"):
+        parser.error("Set OPS_USERNAME and OPS_PASSWORD in the environment")
+    if not normalize_database_url(os.getenv("DATABASE_URL", "")).startswith("postgresql+psycopg://"):
+        parser.error("Set the deployment PostgreSQL DATABASE_URL for read-only usage verification")
+    if args.verify_awb is not None:
+        try:
+            with httpx.Client(base_url=args.base_url.rstrip("/"), timeout=args.timeout) as app:
+                detail = _verify_gemini(app, _ops_auth(), args.verify_awb)
+            print(f"Persistence PASS {detail}")
+            return 0
+        except Exception as exc:
+            print(f"Persistence FAIL: {type(exc).__name__}")
+            return 1
 
     results = run_smoke_suite(
         args.base_url,
         tms_base_url=args.tms_base_url,
-        ops_user=ops_user,
-        ops_pass=ops_pass,
         timeout=args.timeout,
     )
     print(format_smoke_report(results))

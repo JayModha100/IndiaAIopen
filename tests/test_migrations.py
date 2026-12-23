@@ -8,11 +8,12 @@ from alembic import command
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.util import CommandError
+from alembic.script import ScriptDirectory
 import pytest
 import sqlalchemy as sa
 
 from app import config, ledger, models
-from app.db import Base, create_db_engine, init_db, verify_schema_matches_metadata
+from app.db import Base, create_db_engine, init_db, verify_0001_baseline_schema, verify_schema_matches_metadata
 
 BASELINE = "0001_baseline_schema"
 REVISION = "0002_attempt_lifecycle_ownership"
@@ -184,3 +185,23 @@ def test_legacy_stamp_is_revision_specific(database):
     command.stamp(cfg, BASELINE)
     command.upgrade(cfg, "head")
     assert_schema(cfg, engine)
+
+
+def test_every_revision_fits_version_column(database):
+    cfg, _ = database
+    revisions = [r.revision for r in ScriptDirectory.from_config(cfg).walk_revisions()]
+    assert {BASELINE, REVISION}.issubset(revisions)
+    for rev in revisions:
+        assert 0 < len(rev) <= 32, rev
+
+
+def test_frozen_baseline_and_current_schema_are_distinct(database):
+    cfg, engine = database
+    command.upgrade(cfg, BASELINE)
+    assert verify_0001_baseline_schema(engine)["matches"]
+    before = verify_schema_matches_metadata(engine)
+    assert not before["matches"] and before["missing_tables"] == ["delivery_attempts"]
+    assert "owner_type" in before["missing_columns"]["conversations"]
+    command.upgrade(cfg, "head")
+    assert verify_schema_matches_metadata(engine)["matches"]
+    assert not verify_0001_baseline_schema(engine)["matches"]

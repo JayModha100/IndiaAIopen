@@ -1,6 +1,12 @@
 """Offline regression tests for scripts/smoke_live.py safety, Retry-After, and false positives."""
 
+import sys
+
 import httpx
+import pytest
+from sqlalchemy import create_engine
+
+from scripts import smoke_live as smoke
 
 from scripts.smoke_live import (
     _is_explicit_tms_opted_out,
@@ -10,6 +16,13 @@ from scripts.smoke_live import (
     format_smoke_report,
     run_smoke_suite,
 )
+
+
+@pytest.fixture(autouse=True)
+def local_ops(monkeypatch):
+    monkeypatch.setenv("OPS_USERNAME", "ops")
+    monkeypatch.setenv("OPS_PASSWORD", "secret-ops")
+    monkeypatch.setenv("DATABASE_URL", "sqlite://")
 
 
 def test_smoke_tms_retry_honors_full_90s_retry_after() -> None:
@@ -103,8 +116,6 @@ def test_stop_verification_rejects_missing_messages_truthy_strings_and_ambiguous
         results = run_smoke_suite(
             "https://app.example",
             tms_base_url="https://tms.example",
-            ops_user="ops",
-            ops_pass="secret-ops",
             app_client=app_c,
             tms_client=tms_c,
             sleep_fn=lambda _: None,
@@ -129,8 +140,6 @@ def test_stop_verification_rejects_missing_messages_truthy_strings_and_ambiguous
         res_zero = run_smoke_suite(
             "https://app.example",
             tms_base_url="https://tms.example",
-            ops_user="ops",
-            ops_pass="secret-ops",
             app_client=app_c2,
             tms_client=tms_c2,
             sleep_fn=lambda _: None,
@@ -253,8 +262,6 @@ def test_smoke_suite_rejects_false_positive_confirmation_and_sanitizes_output(ca
         results = run_smoke_suite(
             "https://app.example",
             tms_base_url="https://tms.example",
-            ops_user="ops",
-            ops_pass="secret-ops",
             app_client=app_c,
             tms_client=tms_c,
             sleep_fn=lambda _: None,
@@ -277,3 +284,92 @@ def test_smoke_suite_rejects_false_positive_confirmation_and_sanitizes_output(ca
     assert secret_key[-4:] not in combined_output
     assert secret_phone not in combined_output
     assert secret_note not in combined_output
+
+
+@pytest.mark.parametrize("fault", ["", "early", "no_write", "stale_ops", "wrong_awb"])
+def test_rto_confirmation_and_projection(fault):
+    confirmed = False
+
+    def handler(req):
+        nonlocal confirmed
+        path = req.url.path
+        if path == "/v1/sandbox/ndr":
+            data = {"awb": "RTO-1"}
+        elif path == "/api/eval/conversations":
+            data = {"conversation_id": "cid"}
+        elif path.endswith("/messages"):
+            confirmed = b"Yes, cancel it" in req.content
+            data = {"messages": [{"text": "Confirmed!" if confirmed else "Cancel?"}]}
+        elif path == "/v1/shipments/RTO-1":
+            done = fault == "early" or (confirmed and fault != "no_write")
+            data = {"awb": "wrong" if fault == "wrong_awb" else "RTO-1",
+                    "status": "rto_initiated" if done else "open"}
+        else:
+            assert req.headers.get("authorization") and path == "/api/ops/conversations/cid"
+            data = {"conversation": {"id": "cid", "state": "resolved"},
+                    "shipment": {"awb": "RTO-1", "outcome_action": "rto",
+                                 "status": "open" if fault == "stale_ops" else "rto_confirmed"}}
+        return httpx.Response(200, json=data)
+
+    with httpx.Client(base_url="https://mock.invalid", transport=httpx.MockTransport(handler)) as client:
+        result = smoke._rto_check(client, client, {}, "test", smoke._ops_auth(), lambda _: None)
+    assert result.passed == (not fault)
+    if fault == "early":
+        assert not confirmed
+
+
+@pytest.mark.parametrize("fault", ["", "prompt_tokens", "completion_tokens", "cost_inr",
+                                  "missing_row", "wrong_tenant", "wrong_cost", "lost_event", "wrong_id"])
+def test_read_only_restart_and_persisted_usage(monkeypatch, fault):
+    engine = create_engine("sqlite://")
+    with engine.begin() as db:
+        db.exec_driver_sql("CREATE TABLE conversations(id, awb, channel, tenant_fingerprint)")
+        db.exec_driver_sql("INSERT INTO conversations VALUES ('cid', 'A1', 'eval', 'tenant')")
+        db.exec_driver_sql("CREATE TABLE timeline_events(id, conversation_id, awb, event_type)")
+        db.exec_driver_sql("INSERT INTO timeline_events VALUES (8, 'cid', 'A1', 'llm_used')")
+        db.exec_driver_sql("CREATE TABLE llm_usage_events(conversation_id, awb, tenant_key_hash, "
+                           "prompt_tokens, completion_tokens, total_tokens, cost_inr)")
+        if fault != "missing_row":
+            db.exec_driver_sql("INSERT INTO llm_usage_events VALUES ('cid', 'A1', ?, 10, 5, 15, 0.05)",
+                               ("other" if fault == "wrong_tenant" else "tenant",))
+
+    def read(awb):
+        with engine.connect() as conn:
+            conn.exec_driver_sql("PRAGMA query_only=ON")
+            return smoke._usage_row(conn, awb)
+
+    meta = dict(llm_used=True, prompt_tokens=10, completion_tokens=5, total_tokens=15, cost_inr=0.05)
+    if fault in meta:
+        meta[fault] = 0
+    if fault == "wrong_cost":
+        meta["cost_inr"] = 0.06
+    calls = []
+
+    def handler(req):
+        calls.append((req.method, req.url.path))
+        assert req.headers["authorization"].startswith("Basic ")
+        return httpx.Response(200, json={
+            "conversation": dict(id="other" if fault == "wrong_id" else "cid", awb="A1", channel="eval"),
+            "shipment": {"awb": "A1"},
+            "timeline": [] if fault == "lost_event" else [
+                dict(id=8, conversation_id="cid", awb="A1", event_type="llm_used", metadata=meta)],
+        })
+
+    client = httpx.Client(base_url="https://mock.invalid", transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(httpx, "Client", lambda **kw: client)
+    monkeypatch.setattr(smoke, "_read_usage", read)
+    monkeypatch.setenv("DATABASE_URL", "postgresql://mock.invalid/test")
+    monkeypatch.setattr(sys, "argv", ["smoke", "--base-url", "https://mock.invalid", "--verify-awb", "A1"])
+    assert smoke.main() == int(bool(fault))
+    assert calls == ([] if fault in {"missing_row", "wrong_tenant"} else [("GET", "/api/ops/conversations/cid")])
+    engine.dispose()
+
+
+@pytest.mark.parametrize("flag", ["--ops-user", "--ops-pass"])
+def test_ops_cli_flags_rejected(monkeypatch, flag):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://mock.invalid/test")
+    monkeypatch.setattr(sys, "argv", ["smoke", "--base-url", "https://mock.invalid", flag, "invalid"])
+    monkeypatch.setattr(smoke, "run_smoke_suite", lambda *a, **kw: pytest.fail("Unexpected smoke run"))
+    with pytest.raises(SystemExit) as exc:
+        smoke.main()
+    assert exc.value.code == 2

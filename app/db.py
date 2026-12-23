@@ -70,23 +70,52 @@ def _column_matches(column, reflected, dialect) -> bool:
     return expected == actual and column.nullable == reflected["nullable"]
 
 
-def verify_schema_matches_metadata(engine: Engine | Connection, *, baseline: bool = False) -> dict:
-    """Read-only schema preflight. Use baseline=True for a legacy 0001 stamp. Inspect the intended target before stamping.
+def verify_0001_baseline_schema(engine: Engine | Connection) -> dict:
+    """Inspect legacy tables against 0001 alone, without executing any DDL."""
+    from pathlib import Path
 
-    A mismatch requires operator review. The Alembic version table is bookkeeping
-    and is ignored on both legacy and versioned databases.
-    """
+    from alembic.util import load_python_file
+    from sqlalchemy import Index, MetaData, Table
+
+    metadata = MetaData()
+
+    class Declarations:
+        # Capture only the two declaration operations used by frozen 0001.
+        # No bind or Alembic migration context is supplied to this collector.
+        @staticmethod
+        def create_table(name, *columns):
+            return Table(name, metadata, *columns)
+
+        @staticmethod
+        def create_index(name, table, columns, *, unique):
+            return Index(name, *(metadata.tables[table].c[key] for key in columns), unique=unique)
+
+    directory = Path(__file__).resolve().parents[1] / "migrations" / "versions"
+    # load_python_file returns a fresh module, leaving Alembic's global op intact.
+    revision = load_python_file(str(directory), "0001_baseline_schema.py")
+    revision.op = Declarations
+    revision.upgrade()
+    if revision.revision != "0001_baseline_schema" or len(metadata.tables) != 8:
+        raise RuntimeError("Invalid 0001 baseline definition")
+    return _inspect_schema(engine, metadata.tables)
+
+
+def verify_schema_matches_metadata(engine: Engine | Connection, *, baseline: bool = False) -> dict:
+    """Check current ORM metadata. Preserve baseline=True for the Alembic stamp guard."""
+    if baseline:
+        return verify_0001_baseline_schema(engine)
     import app.ledger  # noqa: F401
     import app.models  # noqa: F401
 
+    return _inspect_schema(engine, Base.metadata.tables)
+
+
+def _inspect_schema(engine, tables) -> dict:
     if isinstance(engine, Engine):
         with engine.connect() as connection:
-            return verify_schema_matches_metadata(connection, baseline=baseline)
+            return _inspect_schema(connection, tables)
 
     inspector = inspect(engine)
-    tables = dict(Base.metadata.tables)
-    if baseline:
-        tables.pop("delivery_attempts")
     actual = set(inspector.get_table_names()) - {"alembic_version"}
     missing_columns, extra_columns, changed_columns = {}, {}, {}
     index_mismatches, constraint_mismatches = {}, {}
@@ -94,8 +123,6 @@ def verify_schema_matches_metadata(engine: Engine | Connection, *, baseline: boo
         table = tables[name]
         columns = {col["name"]: col for col in inspector.get_columns(name)}
         expected = set(table.c.keys())
-        if baseline and name == "conversations":
-            expected -= {"attempt_no", "owner_type", "owner_id", "version"}
         if missing := sorted(expected - columns.keys()):
             missing_columns[name] = missing
         if extra := sorted(columns.keys() - expected):
