@@ -15,7 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import text
+from sqlalchemy import exists, select, text
 from sqlalchemy.orm.exc import StaleDataError
 
 from app.conversation_policy import get_conversation_lock, set_conversation_ownership
@@ -444,10 +444,20 @@ def ops_system_health(
     }
 
 
+_BUCKETS = {
+    "action": ("open", "in_progress", "escalated_ops", "human_takeover"),
+    "rescued": ("rescued",),
+    "rto": ("rto_confirmed",),
+    "closed": ("opted_out", "closed_abusive"),
+    "all": (),
+}
+
+
 @router.get("/api/ops/conversations")
 def list_ops_conversations(
     request: Request,
     status: str | None = None,
+    bucket: str | None = None,
     reason_code: str | None = None,
     language: str | None = None,
     brand: str | None = None,
@@ -469,6 +479,12 @@ def list_ops_conversations(
         )
         query = query.filter(Conversation.tenant_fingerprint == tenant_fp,
                              Shipment.tenant_fingerprint == tenant_fp)
+        if bucket:
+            states = _BUCKETS.get(bucket.strip().lower())
+            if states is None:
+                raise HTTPException(422, "Unknown queue bucket.")
+            if states:
+                query = query.filter(Shipment.status.in_(states) | Conversation.state.in_(states))
         if status:
             statuses = [part.strip() for part in status.split(",") if part.strip()]
             if statuses:
@@ -490,28 +506,28 @@ def list_ops_conversations(
             )
 
         total = query.count()
+        # Avoid two extra database round trips for each displayed row.
+        latest_id = (
+            select(Message.id).where(Message.conversation_id == Conversation.id)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(1).correlate(Conversation).scalar_subquery()
+        )
+        has_human = exists().where(
+            Message.conversation_id == Conversation.id, Message.sender == "human_ops"
+        ).correlate(Conversation)
         rows = (
-            query.order_by(
-                Conversation.last_message_at.desc(),
-                Conversation.started_at.desc(),
-            )
-            .offset(offset)
-            .limit(limit)
-            .all()
+            query.add_columns(Message, has_human)
+            .outerjoin(Message, Message.id == latest_id)
+            .order_by(Conversation.last_message_at.desc().nulls_last(), Conversation.id.desc())
+            .offset(offset).limit(limit).all()
         )
 
         items: list[dict[str, Any]] = []
-        for conv, shipment in rows:
-            latest_msg = (
-                session.query(Message)
-                .filter(Message.conversation_id == conv.id)
-                .order_by(Message.created_at.desc(), Message.id.desc())
-                .first()
-            )
+        for conv, shipment, latest_msg, human in rows:
             rto_risk, rto_risk_reason = compute_rto_risk(
                 shipment, runtime_settings=runtime_settings
             )
-            resolution_source = get_resolution_source(session, conv, shipment)
+            resolution_source = get_resolution_source(session, conv, shipment, has_human_ops=human)
             entry = serialize_conversation(conv)
             entry["rto_risk"] = rto_risk
             entry["rto_risk_reason"] = rto_risk_reason
@@ -527,6 +543,7 @@ def list_ops_conversations(
             "total": total,
             "limit": limit,
             "offset": offset,
+            "has_more": offset + len(items) < total,
         }
 
 
@@ -695,7 +712,7 @@ async def _run_background_poll(
             tms_client,
             api_key=runtime_settings.tms_api_key,
             max_pages=max_pages,
-            max_new_conversations=runtime_settings.max_new_conversations_per_poll,
+            max_new_conversations=runtime_settings.outreach_batch_size,
         )
         reminder_stats = await asyncio.to_thread(
             _sweep_reminders_sync,

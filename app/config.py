@@ -54,7 +54,7 @@ class Settings:
     poll_interval_seconds: int = 120
     reminder_after_minutes: int = 30
     escalate_after_minutes: int = 60
-    max_new_conversations_per_poll: int = 5
+    outreach_batch_size: int = 25
     ops_username: str = "ops"
     ops_password: str = ""
     webhook_secret: str = field(default="", repr=False)
@@ -126,9 +126,7 @@ def load_settings() -> Settings:
         escalate_after_minutes=_parse_int(
             os.getenv("ESCALATE_AFTER_MINUTES"), 60, minimum=1
         ),
-        max_new_conversations_per_poll=_parse_int(
-            os.getenv("MAX_NEW_CONVERSATIONS_PER_POLL"), 5, minimum=0
-        ),
+        outreach_batch_size=_parse_int(os.getenv("OUTREACH_BATCH_SIZE"), 25, minimum=0),
         ops_username=os.getenv("OPS_USERNAME", "ops"),
         ops_password=os.getenv("OPS_PASSWORD", ""),
         webhook_secret=os.getenv("WEBHOOK_SECRET", ""),

@@ -138,7 +138,7 @@
           </div>
 
           <!-- Dense Queue Table -->
-          <div class="overflow-x-auto max-h-64 overflow-y-auto">
+          <div id="queue-scroll" class="overflow-x-auto max-h-64 overflow-y-auto">
             <table class="w-full text-left border-collapse text-xs">
               <thead class="bg-slate-100 text-slate-600 uppercase text-[11px] sticky top-0">
                 <tr>
@@ -155,6 +155,20 @@
               <tbody id="queue-table-body" class="divide-y divide-slate-200 bg-white"></tbody>
             </table>
           </div>
+          <nav aria-label="Queue pagination" class="flex flex-wrap items-center gap-3 border-t border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-600">
+            <span id="queue-range" role="status" class="mr-auto tabular-nums">Showing 0 of 0</span>
+            <label class="flex items-center gap-2" for="queue-page-size">Page size
+              <select id="queue-page-size" class="rounded-md border border-slate-300 bg-white px-2 py-1">
+                <option value="20">20</option>
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+              </select>
+            </label>
+            <div class="flex gap-1.5">
+              <button type="button" id="queue-prev" disabled class="rounded-md border border-slate-300 bg-white px-3 py-1 font-medium enabled:hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed">Previous</button>
+              <button type="button" id="queue-next" disabled class="rounded-md border border-slate-300 bg-white px-3 py-1 font-medium enabled:hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed">Next</button>
+            </div>
+          </nav>
         </div>
 
         <!-- 3-Pane Detail Workspace (Conversation Thread + Shipment/Audit Rail) -->

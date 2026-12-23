@@ -163,6 +163,8 @@ def append_timeline_event(
     summary: str,
     conversation_id: str | None = None,
     metadata: dict[str, Any] | None = None,
+    *,
+    commit: bool = True,
 ) -> TimelineEvent:
     """Persist a PII-sanitized timeline event for a shipment."""
     # The legacy summary parameter is deliberately ignored. Only event codes
@@ -183,8 +185,9 @@ def append_timeline_event(
         created_at=_utcnow(),
     )
     session.add(event)
-    session.commit()
-    session.refresh(event)
+    if commit:
+        session.commit()
+        session.refresh(event)
     return event
 
 
@@ -382,6 +385,8 @@ def create_conversation(
     language: str = "en",
     eval_tms_api_key: str | None = None,
     runtime_settings: config_module.Settings | None = None,
+    *,
+    commit: bool = True,
 ) -> Conversation:
     """Create a conversation unless the shipment/customer phone has opted out."""
     shipment = session.get(Shipment, awb)
@@ -430,9 +435,7 @@ def create_conversation(
         shipment.status = "in_progress"
         shipment.updated_at = now
 
-    session.commit()
-    session.refresh(conversation)
-
+    session.flush()
     append_timeline_event(
         session,
         awb=awb,
@@ -440,6 +443,7 @@ def create_conversation(
         summary=f"Conversation started on {channel} ({language})",
         conversation_id=conversation.id,
         metadata={"channel": channel, "language": language},
+        commit=commit,
     )
     return conversation
 
@@ -931,17 +935,20 @@ def get_resolution_source(
     session: Session,
     conversation: Conversation,
     shipment: Shipment | None = None,
+    *,
+    has_human_ops: bool | None = None,
 ) -> str:
     """Return 'human_ops' if any human_ops message exists, else 'ai_agent' if resolved, else 'pending'."""
-    has_human_ops = (
-        session.query(Message.id)
-        .filter(
-            Message.conversation_id == conversation.id,
-            Message.sender == "human_ops",
+    if has_human_ops is None:
+        has_human_ops = (
+            session.query(Message.id)
+            .filter(
+                Message.conversation_id == conversation.id,
+                Message.sender == "human_ops",
+            )
+            .first()
+            is not None
         )
-        .first()
-        is not None
-    )
     if has_human_ops:
         return "human_ops"
     if conversation.state == "resolved":

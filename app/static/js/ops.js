@@ -2,16 +2,13 @@
   "use strict";
 
   const TERMINAL_STATES = new Set(["resolved", "opted_out", "closed_abusive"]);
-  const BUCKET_STATUS_FILTERS = {
-    action: "open,in_progress,escalated_ops,human_takeover",
-    rescued: "rescued",
-    rto: "rto_confirmed",
-    closed: "opted_out,closed_abusive",
-    all: "",
-  };
 
   let activeNav = "queue";
   let activeBucket = "action";
+  let queueOffset = 0;
+  let queueLimit = 50;
+  let queueRequest = 0;
+  let queueHasMore = false;
   let selectedConversationId = null;
   let currentDetail = null;
   let pollWatcherTimer = null;
@@ -454,16 +451,51 @@
   }
 
   async function loadQueue() {
+    const request = ++queueRequest;
     const params = new URLSearchParams();
-    const bucketStatus = BUCKET_STATUS_FILTERS[activeBucket] || "";
-    if (bucketStatus) params.set("status", bucketStatus);
+    params.set("bucket", activeBucket);
+    params.set("limit", String(queueLimit));
     if (el("filter-reason").value) params.set("reason_code", el("filter-reason").value);
     if (el("filter-language").value) params.set("language", el("filter-language").value);
     if (el("filter-brand").value) params.set("brand", el("filter-brand").value);
     if (el("filter-search").value.trim()) params.set("q", el("filter-search").value.trim());
-    const qs = params.toString();
-    const data = await apiFetch("/api/ops/conversations" + (qs ? "?" + qs : ""));
-    renderQueueTable(data);
+    el("queue-prev").disabled = el("queue-next").disabled = true;
+    try {
+      while (request === queueRequest) {
+        params.set("offset", String(queueOffset));
+        const data = await apiFetch("/api/ops/conversations?" + params.toString());
+        if (request !== queueRequest) return;
+        if (queueOffset > 0 && queueOffset >= data.total) {
+          queueOffset = Math.floor(Math.max(0, data.total - 1) / queueLimit) * queueLimit;
+          el("queue-scroll").scrollTop = 0;
+          continue;
+        }
+        queueHasMore = data.has_more;
+        renderQueueTable(data);
+        const end = data.offset + data.conversations.length;
+        el("queue-range").textContent = data.total
+          ? "Showing " + (data.offset + 1) + "–" + end + " of " + data.total
+          : "Showing 0 of 0";
+        break;
+      }
+    } catch (err) {
+      if (request === queueRequest) throw err;
+    } finally {
+      if (request === queueRequest) {
+        el("queue-prev").disabled = queueOffset === 0;
+        el("queue-next").disabled = !queueHasMore;
+      }
+    }
+  }
+
+  function changeQueuePage(offset) {
+    queueOffset = Math.max(0, offset);
+    el("queue-scroll").scrollTop = 0;
+    loadQueue().then(clearError).catch((err) => showError(err.message));
+  }
+
+  function resetQueue() {
+    changeQueuePage(0);
   }
 
   async function loadConversationDetail(conversationId) {
@@ -771,7 +803,7 @@
       document.querySelectorAll("[data-bucket]").forEach((b) => {
         b.classList.toggle("active", b.getAttribute("data-bucket") === activeBucket);
       });
-      refreshActiveView();
+      resetQueue();
     });
   });
 
@@ -867,9 +899,15 @@
   });
 
   ["filter-reason", "filter-language", "filter-brand"].forEach((id) => {
-    el(id).addEventListener("change", refreshActiveView);
+    el(id).addEventListener("change", resetQueue);
   });
-  el("filter-search").addEventListener("input", refreshActiveView);
+  el("filter-search").addEventListener("input", resetQueue);
+  el("queue-page-size").addEventListener("change", () => {
+    queueLimit = Number(el("queue-page-size").value);
+    resetQueue();
+  });
+  el("queue-prev").addEventListener("click", () => changeQueuePage(queueOffset - queueLimit));
+  el("queue-next").addEventListener("click", () => changeQueuePage(queueOffset + queueLimit));
 
   // Auto-refresh OFF by default; runs every 5s ONLY when enabled AND tab is visible
   setInterval(() => {

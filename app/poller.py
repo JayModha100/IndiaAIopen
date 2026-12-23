@@ -6,17 +6,20 @@ import json
 import logging
 from weakref import WeakValueDictionary
 
+from sqlalchemy import DateTime, case, cast, exists, func, or_, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.access_policy import purge_expired_eval_credentials
-from app.agent import generate_opener, normalize_language, trigger_no_reply_reminder
+from app.agent import trigger_no_reply_reminder
+from app.reply_templates import generate_opener, normalize_language
 import app.config as config_module
 from app.ledger import compute_api_key_fingerprint
-from app.models import Conversation, Message, Shipment, TimelineEvent
+from app.models import Conversation, DeliveryAttempt, Message, PhoneOptOut, Shipment, TimelineEvent
 from app.state_store import (
     CLOSED_CONVERSATION_STATES,
     CustomerOptedOutError,
     TenantMismatchError,
+    _normalize_phone,
     add_message,
     create_conversation,
     is_phone_opted_out,
@@ -68,6 +71,130 @@ def _customer_replied_after_reminder(
 _poll_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
+async def _worker(fn, *args):
+    # A cancelled worker thread must finish before we release the tenant lock.
+    task = asyncio.create_task(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await task
+        raise
+
+
+async def ingest_ndr_pages(
+    session_factory: sessionmaker[Session], tms_client: TMSClient,
+    api_key: str, max_pages: int | None = None,
+) -> dict[str, int]:
+    """Persist LOW-priority pages independently of outreach."""
+    records = await tms_client.list_ndr_pages(
+        status="open", per_page=50, max_pages=max_pages, api_key=api_key,
+    )
+    return await _worker(_ingest_records, session_factory, records, api_key)
+
+
+def _ingest_records(session_factory, records, api_key):
+    ingested = 0
+    with session_factory() as session:
+        for record in records:
+            if not isinstance(record, dict) or not str(record.get("awb") or "").strip():
+                continue
+            awb = str(record["awb"])
+            existed = session.get(Shipment, awb) is not None
+            try:
+                upsert_shipment_from_ndr(session, record, tenant_api_key=api_key)
+            except (TenantMismatchError, ValueError) as exc:
+                session.rollback()
+                logger.warning("Skipping NDR poll record for AWB %s: %s", awb, type(exc).__name__)
+                continue
+            if not existed:
+                ingested += 1
+    return {"fetched": len(records), "ingested": ingested}
+
+
+def _outreach_candidates(session: Session, tenant: str):
+    """Select only current attempts, excluding even closed chats on that attempt."""
+    attempt = DeliveryAttempt
+    contacted = exists().where(
+        Conversation.tenant_fingerprint == attempt.tenant_key_hash,
+        Conversation.awb == attempt.awb,
+        Conversation.attempt_no == attempt.attempt_no,
+        Conversation.channel == "web_chat",
+    )
+    dialect = session.connection().dialect
+    if dialect.name == "sqlite":
+        session.connection().connection.driver_connection.create_function(
+            "ndr_phone", 1, _normalize_phone, deterministic=True
+        )
+        phone = func.ndr_phone(Shipment.customer_phone)
+        oldest = func.coalesce(func.julianday(attempt.attempted_at), func.julianday(attempt.created_at))
+    else:
+        phone = func.right(func.regexp_replace(Shipment.customer_phone, "[^0-9]", "", "g"), 10)
+        stamp = func.nullif(attempt.attempted_at, "")
+        if dialect.server_version_info >= (16,):
+            stamp = case((func.pg_input_is_valid(stamp, "timestamptz"), stamp))
+        oldest = func.coalesce(cast(stamp, DateTime(timezone=True)), attempt.created_at)
+
+    suppressed = or_(
+        Shipment.status == "opted_out", attempt.status == "opted_out",
+        exists().where(PhoneOptOut.tenant_fingerprint == tenant, PhoneOptOut.normalized_phone == phone),
+    )
+    candidates = (
+        session.query(attempt, Shipment)
+        .join(Shipment, Shipment.awb == attempt.awb)
+        .filter(
+            attempt.tenant_key_hash == tenant, Shipment.tenant_fingerprint == tenant,
+            attempt.attempt_no == Shipment.attempt_no,
+            attempt.status.in_(("open", "opted_out")), ~contacted,
+        )
+    )
+    return candidates, suppressed, oldest
+
+
+def initiate_eligible_outreach(
+    session: Session, tenant_key_hash: str, batch_size: int | None = None,
+) -> dict[str, int]:
+    """Drain one bounded batch from the entire persisted tenant backlog."""
+    limit = config_module.settings.outreach_batch_size if batch_size is None else max(0, batch_size)
+    candidates, suppressed, oldest = _outreach_candidates(session, tenant_key_hash)
+    total, skipped = candidates.with_entities(func.count(), func.count().filter(suppressed)).one()
+    rows = (
+        candidates.filter(~suppressed, DeliveryAttempt.status == "open")
+        .order_by(oldest.asc(), DeliveryAttempt.id.asc()).limit(limit).all()
+    )
+    started = 0
+    for attempt, shipment in rows:
+        language = normalize_language(shipment.preferred_language)
+        try:
+            # The claim, thread and audit event commit with the opener.
+            claimed = session.execute(
+                update(DeliveryAttempt)
+                .where(DeliveryAttempt.id == attempt.id, DeliveryAttempt.status == "open")
+                .values(status="in_progress")
+            )
+            if not claimed.rowcount:
+                session.rollback()
+                continue
+            conv = create_conversation(
+                session, shipment.awb, channel="web_chat", language=language, commit=False,
+            )
+            add_message(session, conv.id, "agent", generate_opener(shipment, language))
+        except CustomerOptedOutError:
+            session.rollback()
+            skipped += 1
+            continue
+        except Exception:
+            session.rollback()
+            raise
+        started += 1
+    return {"eligible_found": total - skipped, "conversations_started": started,
+            "skipped_opted_out": skipped}
+
+
+def _start_batch(session_factory, tenant, batch_size):
+    with session_factory() as session:
+        return initiate_eligible_outreach(session, tenant, batch_size)
+
+
 async def poll_open_ndrs(
     session_factory: sessionmaker[Session],
     tms_client: TMSClient,
@@ -75,124 +202,15 @@ async def poll_open_ndrs(
     max_pages: int | None = None,
     max_new_conversations: int | None = None,
 ) -> dict[str, int]:
-    """Poll open NDRs across all pages (LOW priority) and start capped outreach."""
-    effective_key = (
-        api_key
-        if api_key is not None
-        else (getattr(tms_client, "_default_api_key", "") or config_module.settings.tms_api_key)
+    """Serialize ingestion and outreach. Reminders run separately."""
+    key = api_key if api_key is not None else (
+        getattr(tms_client, "_default_api_key", "") or config_module.settings.tms_api_key
     )
-    tenant = compute_api_key_fingerprint(effective_key)
+    tenant = compute_api_key_fingerprint(key) if key else ""
     async with _poll_locks.setdefault(tenant, asyncio.Lock()):
-        records = await tms_client.list_ndr_pages(
-            status="open",
-            per_page=50,
-            max_pages=max_pages,
-            api_key=api_key,
-        )
-        conversation_cap = (
-            config_module.settings.max_new_conversations_per_poll
-            if max_new_conversations is None
-            else max(0, int(max_new_conversations))
-        )
-
-        fetched = len(records)
-        ingestion = asyncio.create_task(asyncio.to_thread(
-            _ingest_polled_ndrs_sync,
-            session_factory,
-            records,
-            effective_key,
-            conversation_cap,
-            fetched,
-        ))
-        try:
-            return await asyncio.shield(ingestion)
-        except asyncio.CancelledError:
-            # A worker thread keeps running after task cancellation.
-            await ingestion
-            raise
-
-
-def _ingest_polled_ndrs_sync(
-    session_factory: sessionmaker[Session],
-    records: list[dict],
-    effective_key: str,
-    conversation_cap: int,
-    fetched: int,
-) -> dict[str, int]:
-    """Run synchronous DB ingestion and opener creation outside the event loop."""
-    ingested = 0
-    conversations_started = 0
-
-    with session_factory() as session:
-        for record in records:
-            if not isinstance(record, dict):
-                continue
-            awb = str(record.get("awb") or "").strip()
-            if not awb:
-                continue
-
-            existed = session.get(Shipment, awb) is not None
-            try:
-                shipment = upsert_shipment_from_ndr(
-                    session, record, tenant_api_key=effective_key
-                )
-            except (TenantMismatchError, ValueError) as exc:
-                logger.warning(
-                    "Skipping NDR poll record for AWB %s: %s",
-                    awb,
-                    type(exc).__name__,
-                )
-                continue
-
-            if not existed:
-                ingested += 1
-
-            if conversations_started >= conversation_cap:
-                continue
-
-            if shipment.status != "open":
-                continue
-
-            if is_phone_opted_out(
-                session,
-                shipment.customer_phone,
-                tenant_fingerprint=shipment.tenant_fingerprint,
-            ):
-                continue
-
-            active_conv = (
-                session.query(Conversation)
-                .filter(
-                    Conversation.awb == shipment.awb,
-                    Conversation.attempt_no == shipment.attempt_no,
-                    Conversation.channel == "web_chat",
-                    Conversation.state.notin_(list(CLOSED_CONVERSATION_STATES)),
-                )
-                .first()
-            )
-            if active_conv is not None:
-                continue
-
-            lang = normalize_language(shipment.preferred_language)
-            try:
-                conv = create_conversation(
-                    session,
-                    shipment.awb,
-                    channel="web_chat",
-                    language=lang,
-                )
-            except CustomerOptedOutError:
-                continue
-
-            opener_text = generate_opener(shipment, language=lang)
-            add_message(session, conv.id, "agent", opener_text)
-            conversations_started += 1
-
-    return {
-        "fetched": fetched,
-        "ingested": ingested,
-        "conversations_started": conversations_started,
-    }
+        ingestion = await ingest_ndr_pages(session_factory, tms_client, key, max_pages)
+        outreach = await _worker(_start_batch, session_factory, tenant, max_new_conversations)
+        return {**ingestion, "conversations_started": outreach["conversations_started"]}
 
 
 def sweep_no_reply_reminders(

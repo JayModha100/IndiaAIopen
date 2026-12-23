@@ -99,7 +99,7 @@ async def _poller_loop(fastapi_app: FastAPI) -> None:
                 tms_client,
                 api_key=runtime_settings.tms_api_key,
                 max_pages=None,
-                max_new_conversations=runtime_settings.max_new_conversations_per_poll,
+                max_new_conversations=runtime_settings.outreach_batch_size,
             )
             await asyncio.to_thread(_run_sweep_sync, session_factory, runtime_settings)
         except asyncio.CancelledError:
