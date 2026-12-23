@@ -89,7 +89,8 @@ def test_confirmation_integrity():
     assert audit.early == audit.invalid == 1 and audit.duplicates == 2
 
 
-@pytest.mark.parametrize("fault", ["", "stale", "promise", "write", "page", "secret"])
+@pytest.mark.parametrize("fault", ["", "stale", "promise", "write", "page", "secret",
+                                   "link_sent", "missing_event", "still_cod"])
 def test_live_additions_offline(fault):
     state = {"cid": "", "confirmed": False, "asked": False}
 
@@ -113,6 +114,14 @@ def test_live_additions_offline(fault):
         elif path.startswith("/v1/shipments/"):
             data = {"payment_mode": "PREPAID" if state["confirmed"] else "COD",
                     "timeline": ["write"] if fault == "write" and state["asked"] else []}
+            if state["confirmed"] and state["cid"] == "COD_NOT_READY" and fault in {
+                "link_sent", "missing_event", "still_cod",
+            }:
+                link = "https://pay.example.invalid/sandbox"
+                data.update(awb=state["cid"], status="NDR", opted_out=False, payment_link=link,
+                            payment_mode="COD" if fault == "still_cod" else "PREPAID_PENDING",
+                            timeline=[] if fault == "missing_event" else [
+                                {"event": "PAYMENT_LINK_SENT", "detail": link}])
         else:
             assert "authorization" in req.headers
             if path == "/api/ops/conversations":
@@ -132,7 +141,8 @@ def test_live_additions_offline(fault):
 
     with httpx.Client(base_url="https://mock.invalid", transport=httpx.MockTransport(handler)) as client:
         results = list(smoke._business_checks(client, client, {}, "fixture", ("ops", "demo"), lambda _: None))
-    assert [r.passed for r in results] == [fault != "stale", fault not in {"promise", "write"},
+    assert [r.passed for r in results] == [fault not in {"stale", "missing_event", "still_cod"},
+                                          fault not in {"promise", "write"},
                                           fault != "page", fault != "secret"]
     assert "private-value" not in repr(results)
 

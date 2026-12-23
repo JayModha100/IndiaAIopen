@@ -262,8 +262,10 @@ def _business_checks(app, tms, headers, key, auth, sleep_fn):
             return False
         replies, _ = _timed_eval_turn(app, cid, "Yes")
         detail = _fetch_ops_detail(app, cid, auth)
+        after = snapshot(awb)
         return (any(_is_positive_confirmation(m["text"]) for m in replies)
-                and snapshot(awb).get("payment_mode") == "PREPAID"
+                and after.get("payment_mode") in ("PREPAID", "PREPAID_PENDING")
+                and verify_write_outcome("payment_mode", awb, {"mode": "prepaid"}, after, snapshot=True)
                 and detail["shipment"]["payment_mode"] == "PREPAID"
                 and detail["conversation"]["state"] == "resolved")
 

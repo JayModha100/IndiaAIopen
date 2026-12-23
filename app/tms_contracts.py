@@ -3,7 +3,7 @@
 import re
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
 
 class Evidence(BaseModel):
@@ -98,11 +98,38 @@ def _match(action: str, awb: str, expected: dict, data: dict) -> bool | None:
     return None
 
 
-def verify_write_outcome(intent_type: str, awb: str, payload: dict, response_data: Any) -> bool:
+def _prepaid_link_sent(data: dict, awb: str, snapshot: bool) -> bool:
+    """Verify the switch to payment by link, never settlement of the payment."""
+    if (not _valid(data, awb) or data.get("awb") != awb or data.get("status") != "NDR"
+            or data.get("opted_out") is not False or "mode" in data):
+        return False
+    link = data.get("payment_link")
+    if not isinstance(link, str) or not link.startswith("https://") or any(c.isspace() for c in link):
+        return False
+    url = HttpUrl(link)
+    if not url.host or url.username or url.password or not (url.path or "").strip("/"):
+        return False
+    # Direct acknowledgements omit the timeline. Reads must independently
+    # corroborate the same link, not just contain a historical payment event.
+    if not snapshot and "timeline" not in data:
+        return True
+    events = data.get("timeline")
+    if not events:
+        return False
+    last = events[-1]
+    return (last.get("event") == "PAYMENT_LINK_SENT" and last.get("detail") == link
+            and _valid(last, awb) and not {"mode", "payment_mode"}.intersection(last))
+
+
+def verify_write_outcome(
+    intent_type: str, awb: str, payload: dict, response_data: Any, *, snapshot: bool = False,
+) -> bool:
     action = _ALIASES.get(intent_type, intent_type)
     if action not in _EVENTS or not isinstance(response_data, dict) or not awb:
         return False
     try:
+        if action == "prepaid" and response_data.get("payment_mode") == "PREPAID_PENDING":
+            return _prepaid_link_sent(response_data, awb, snapshot)
         direct = _match(action, awb, payload, response_data)
         if direct is not None:
             return direct

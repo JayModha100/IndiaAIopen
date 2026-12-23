@@ -23,6 +23,22 @@ NDR = {"awb": "A1", "ndr_id": "N1", "attempt_no": 1, "payment_mode": "COD",
 ATTEMPT = {"date": "2026-12-22", "slot": "morning"}
 ADDRESS = {"line1": "Unit 2", "landmark": "Library", "city": "Mumbai", "pincode": "400013"}
 
+# Captured 2026-12-23. Substitute the fixture AWB and one inert URL for
+# the sensitive link in all three positions, including timeline.detail.
+LINK = "https://pay.example.invalid/synthetic"
+PREPAID_POST = {
+    "awb": "A1", "status": "NDR", "next_attempt": None,
+    "address": {"line1": "[redacted]", "city": "[redacted]", "pincode": "[redacted]"},
+    "payment_mode": "PREPAID_PENDING", "payment_link": LINK, "opted_out": False,
+}
+PREPAID_GET = {
+    **PREPAID_POST, "brand": "Wakefit", "cod_amount": 399,
+    "timeline": [
+        {"at": "2026-12-23T16:58:17.838Z", "event": "DELIVERY_FAILED", "detail": "COD_NOT_READY"},
+        {"at": "2026-12-23T16:58:18.113Z", "event": "PAYMENT_LINK_SENT", "detail": LINK},
+    ],
+}
+
 
 @pytest.fixture
 def store(tmp_path):
@@ -60,6 +76,9 @@ def exercise(store, action, post, snapshot=None, duplicate=False):
             assert snapshot is not None
             return snapshot
         assert request.method == "POST"
+        if action == "prepaid":
+            assert request.url.path == "/v1/shipments/A1/payment-mode"
+            assert json.loads(request.content) == {"mode": "prepaid"}
         if post is None:
             raise httpx.ReadTimeout("dropped", request=request)
         return post
@@ -144,6 +163,44 @@ def test_prepaid_duplicate_and_reopen_preserve_history(store):
     assert db.get(Conversation, conv.id).state == "resolved"
     assert db.query(WritebackEntry).one().id == row.id
     assert before and before <= {event.id for event in db.query(TimelineEvent)}
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_live_payment_link_evidence_projects_switch_once(store, direct):
+    post = httpx.Response(200, json=PREPAID_POST) if direct else None
+    row, methods = exercise(store, "prepaid", post, httpx.Response(200, json=PREPAID_GET),
+                            duplicate=direct)
+    assert methods == (["POST"] if direct else ["POST", "GET"])
+    assert row.status == "succeeded"
+    assert store[2].payment_mode == "PREPAID" and store[2].status == "rescued"
+    assert store[3].state == "resolved"
+
+
+@pytest.mark.parametrize("change", [
+    {"payment_mode": "COD"}, {"mode": "COD"}, {"payment_mode": None},
+    {"payment_link": ""}, {"payment_link": None}, {"payment_link": "not a URL"},
+    {"payment_link": "http://pay.example.invalid/link"}, {"awb": "B2"},
+    {"awb": None}, {"opted_out": True}, {"status": "failed"}, {"ok": False},
+])
+def test_unverified_pending_switch_never_rescues(store, change):
+    row, methods = exercise(store, "prepaid", httpx.Response(200, json={**PREPAID_POST, **change}),
+                            httpx.Response(200, json={**PREPAID_GET, **change}))
+    assert methods == ["POST", "GET"] and row.status == "ambiguous"
+    assert store[2].payment_mode == "COD"
+
+
+@pytest.mark.parametrize("body", [
+    PREPAID_POST, dict(PREPAID_GET, timeline=[]), dict(PREPAID_GET, timeline=[None]),
+    dict(PREPAID_GET, timeline=[{"event": "PAYMENT_LINK_SENT", "detail": "different"}]),
+    dict(PREPAID_GET, timeline=[*PREPAID_GET["timeline"], {"event": "PAYMENT_LINK_FAILED"}]),
+    dict(PREPAID_GET, payment_mode="COD"), {"payment_mode": "PREPAID_PENDING"},
+    {"payment_link": LINK}, {"timeline": PREPAID_GET["timeline"]},
+])
+def test_malformed_prepaid_post_needs_corroborated_snapshot(store, body):
+    row, methods = exercise(store, "prepaid", httpx.Response(200, text="<html>"),
+                            httpx.Response(200, json=body))
+    assert methods == ["POST", "GET"] and row.status == "ambiguous"
+    assert store[2].payment_mode == "COD"
 
 
 def test_verified_address_projection(store):

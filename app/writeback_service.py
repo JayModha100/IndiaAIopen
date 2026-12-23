@@ -26,7 +26,7 @@ async def verify_or_reconcile(
     except Exception:
         # No read error can establish remote success. Never expose response text.
         return None, True
-    if verify_write_outcome(intent, awb, payload, snapshot):
+    if verify_write_outcome(intent, awb, payload, snapshot, snapshot=True):
         return snapshot, True
     return None, True
 
@@ -39,6 +39,7 @@ def _project(db: Session, conversation_id: str, awb: str, action: str, payload: 
         raise ValueError("Missing write-back target")
     now = datetime.now(timezone.utc)
     if action == "prepaid":
+        # Local payment method, not settlement. TMS may still be awaiting payment.
         shipment.payment_mode = "PREPAID"
     elif action == "address_update":
         shipment.address_line1 = payload["line1"]
