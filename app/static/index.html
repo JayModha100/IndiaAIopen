@@ -1,402 +1,146 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Dellivery NDR Rescue — Ops Console</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Dellivery NDR Rescue · Ops Console</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    // The Ops stylesheet owns base element sizing, even when the CDN loads late.
+    if (window.tailwind) window.tailwind.config = { corePlugins: { preflight: false } };
+  </script>
   <link rel="stylesheet" href="/static/css/ops.css" />
 </head>
-<body class="bg-slate-50 text-slate-900 min-h-screen flex flex-col">
-  <!-- Top Bar -->
-  <header class="bg-slate-900 text-white border-b border-slate-800 px-5 py-3">
-    <div class="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-4">
-      <div>
-        <div class="flex items-center gap-2.5">
-          <span class="inline-block w-2.5 h-2.5 rounded-full bg-indigo-400"></span>
-          <h1 class="text-base sm:text-lg font-semibold tracking-tight">Dellivery NDR Rescue</h1>
-          <span class="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">Ops Console</span>
-        </div>
-        <p id="sync-status" class="text-xs text-slate-300 mt-0.5"></p>
-      </div>
-      <div class="flex flex-wrap items-center gap-3">
-        <label class="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
-          <input id="auto-refresh-toggle" type="checkbox" class="rounded border-slate-500" />
-          <span>Auto-refresh (5s, visible tab)</span>
-        </label>
-        <button id="sync-ndrs-btn" type="button" class="bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white text-xs sm:text-sm font-medium px-3.5 py-1.5 rounded-md shadow-sm transition">
-          Sync NDRs
-        </button>
-        <a href="/chat" target="_blank" rel="noopener noreferrer" class="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 text-xs sm:text-sm font-medium px-3.5 py-1.5 rounded-md transition">
-          Customer Chat Simulator
-        </a>
-      </div>
-    </div>
+<body>
+<aside>
+  <div class="brand"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"/></svg><div>Dellivery<span>NDR Rescue</span></div></div>
+  <nav aria-label="Workspace">
+    <h2>Operations</h2>
+    <button data-nav="queue" class="active" aria-current="page"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 4h16v16H4zM4 9h16M9 9v11M9 14h11"/></svg>NDR Queue</button>
+    <button data-nav="analytics"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 20V9m7 11V4m7 16v-7"/></svg>Analytics</button>
+    <h2>System</h2>
+    <button data-nav="health"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 5 18 3-9h4"/></svg>Integrations &amp; Health</button>
+  </nav>
+</aside>
+<main>
+  <header class="topbar">
+    <h1 id="page-title">NDR Queue</h1>
+    <label class="refresh"><input type="checkbox" id="auto-refresh-toggle">Auto-refresh</label>
+    <button class="primary" id="sync-ndrs-btn"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14-5L3 9m0-5v5h5m-4 4a8 8 0 0 0 14 5l3-3m0 5v-5h-5"/></svg>Sync NDRs</button>
+    <a href="/chat" target="_blank" rel="noopener">Customer Chat <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
   </header>
-
-  <!-- Transient Error Banner -->
-  <div id="error-banner" class="hidden bg-rose-50 border-b border-rose-200 px-5 py-2 text-xs text-rose-800 font-medium">
-    <div class="max-w-[1600px] mx-auto flex items-center justify-between gap-2">
-      <span id="error-banner-text"></span>
-      <button id="error-banner-dismiss" type="button" class="text-rose-700 underline text-xs">Dismiss</button>
+  <div id="sync-status" role="status"></div>
+  <div id="error-banner" class="hidden" role="alert"><span id="error-banner-text"></span><button id="error-banner-dismiss" aria-label="Dismiss error">×</button></div>
+  <section id="view-queue">
+    <div class="kpis">
+      <article><div>Contacted<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 14a4 4 0 0 1-4 4H9l-6 4V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3zM8 9h8m-8 4h5"/></svg></div><strong id="metric-contacted">—</strong><small id="metric-contacted-sub"></small></article>
+      <article><div>Needs Action<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2"/></svg></div><strong id="metric-action">—</strong><small id="metric-action-sub">Action Required queue</small></article>
+      <article><div>Rescued<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M8 12l3 3 5-6"/></svg></div><strong id="metric-rescued">—</strong><small id="metric-rescued-sub"></small></article>
+      <article><div>RTO / Opted Out<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 4 3 10l6 6M3 10h11a6 6 0 0 1 6 6v4"/></svg></div><strong id="metric-closures">—</strong><small id="metric-closures-sub">Returns / opt-outs</small></article>
     </div>
-  </div>
-
-  <div class="max-w-[1600px] w-full mx-auto flex-1 flex flex-col lg:flex-row">
-    <!-- Left Navigation Rail -->
-    <aside class="lg:w-56 shrink-0 bg-white border-b lg:border-b-0 lg:border-r border-slate-200 p-3 flex lg:flex-col gap-1.5">
-      <button type="button" data-nav="queue" class="nav-item active text-left px-3 py-2 rounded-md text-sm text-slate-700 hover:bg-slate-100 transition">
-        NDR Queue
-      </button>
-      <button type="button" data-nav="analytics" class="nav-item text-left px-3 py-2 rounded-md text-sm text-slate-700 hover:bg-slate-100 transition">
-        Analytics
-      </button>
-      <button type="button" data-nav="health" class="nav-item text-left px-3 py-2 rounded-md text-sm text-slate-700 hover:bg-slate-100 transition">
-        Integrations &amp; Health
-      </button>
-    </aside>
-
-    <!-- Main Workspace -->
-    <main class="flex-1 min-w-0 p-4 sm:p-5 space-y-4">
-      <!-- KPI Strip -->
-      <div class="flex items-center justify-between text-[11px] text-slate-500 -mb-2">
-        <span>Operational KPIs &mdash; Scope: <strong class="text-slate-700">web_chat</strong> channel only (eval hook conversations excluded)</span>
+    <div class="panel queue">
+      <div class="tabs" aria-label="Queue buckets">
+        <button data-bucket="action" class="active" aria-pressed="true">Action Required</button>
+        <button data-bucket="rescued">Auto-Resolved</button>
+        <button data-bucket="rto">Return / RTO</button>
+        <button data-bucket="closed">Opted Out / Closed</button>
+        <button data-bucket="all">All</button>
       </div>
-      <section class="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-7 gap-3">
-        <div class="bg-white rounded-lg p-3 border border-slate-200 shadow-sm">
-          <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Contacted</div>
-          <div id="metric-contacted" class="text-xl font-bold mt-1 text-slate-900">0</div>
-          <div id="metric-contacted-sub" class="text-[11px] text-slate-400 mt-0.5">0 shipments</div>
-        </div>
-        <div class="bg-white rounded-lg p-3 border border-slate-200 shadow-sm">
-          <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Resolved</div>
-          <div id="metric-resolved" class="text-xl font-bold mt-1 text-slate-900">0</div>
-          <div class="text-[11px] text-slate-400 mt-0.5">rescued + rto + opt-out</div>
-        </div>
-        <div class="bg-white rounded-lg p-3 border border-slate-200 shadow-sm">
-          <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Rescued %</div>
-          <div id="metric-rescued-pct" class="text-xl font-bold mt-1 text-emerald-700">0.0%</div>
-          <div id="metric-rescued-sub" class="text-[11px] text-slate-400 mt-0.5">0 / 0 contacted</div>
-        </div>
-        <div class="bg-white rounded-lg p-3 border border-slate-200 shadow-sm">
-          <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">RTO Confirmed</div>
-          <div id="metric-rto" class="text-xl font-bold mt-1 text-amber-700">0</div>
-          <div class="text-[11px] text-slate-400 mt-0.5">confirmed returns</div>
-        </div>
-        <div class="bg-white rounded-lg p-3 border border-slate-200 shadow-sm">
-          <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Opted Out</div>
-          <div id="metric-opted-out" class="text-xl font-bold mt-1 text-rose-700">0</div>
-          <div class="text-[11px] text-slate-400 mt-0.5">STOP suppressed</div>
-        </div>
-        <div class="bg-white rounded-lg p-3 border border-slate-200 shadow-sm">
-          <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Escalated</div>
-          <div id="metric-escalated" class="text-xl font-bold mt-1 text-indigo-700">0</div>
-          <div class="text-[11px] text-slate-400 mt-0.5">ops handoff</div>
-        </div>
-        <div class="bg-white rounded-lg p-3 border border-slate-200 shadow-sm">
-          <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Median Resolve</div>
-          <div id="metric-median-resolve" class="text-xl font-bold mt-1 text-slate-900">—</div>
-          <div class="text-[11px] text-slate-400 mt-0.5">attempted to closed</div>
-        </div>
-      </section>
-
-      <!-- VIEW 1: NDR Queue -->
-      <section id="view-queue" class="space-y-4">
-        <!-- Queue Bucket Tabs + Filter Bar -->
-        <div class="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden">
-          <div class="px-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-            <div class="flex flex-wrap gap-4 text-xs sm:text-sm">
-              <button type="button" data-bucket="action" class="bucket-tab active py-3">Action Required</button>
-              <button type="button" data-bucket="rescued" class="bucket-tab py-3">Auto-Resolved</button>
-              <button type="button" data-bucket="rto" class="bucket-tab py-3">Return / RTO</button>
-              <button type="button" data-bucket="closed" class="bucket-tab py-3">Opted Out / Closed</button>
-              <button type="button" data-bucket="all" class="bucket-tab py-3">All</button>
-            </div>
-            <span id="conversation-count" class="text-xs text-slate-500 py-2">0 shown</span>
-          </div>
-
-          <div class="p-3 bg-slate-50 border-b border-slate-200 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-            <select id="filter-reason" class="rounded-md border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
-              <option value="">All Reasons</option>
-              <option value="CUSTOMER_NOT_REACHABLE">CUSTOMER_NOT_REACHABLE</option>
-              <option value="ADDRESS_ISSUE">ADDRESS_ISSUE</option>
-              <option value="FUTURE_DELIVERY_REQUESTED">FUTURE_DELIVERY_REQUESTED</option>
-              <option value="CUSTOMER_REFUSED">CUSTOMER_REFUSED</option>
-              <option value="COD_NOT_READY">COD_NOT_READY</option>
-            </select>
-            <select id="filter-language" class="rounded-md border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
-              <option value="">All Languages</option>
-              <option value="en">en</option>
-              <option value="hinglish">hinglish</option>
-              <option value="hi">hi</option>
-              <option value="ta">ta</option>
-            </select>
-            <select id="filter-brand" class="rounded-md border border-slate-300 px-2.5 py-1.5 text-xs bg-white">
-              <option value="">All Brands</option>
-            </select>
-            <input id="filter-search" type="search" placeholder="Search AWB or customer..." class="rounded-md border border-slate-300 px-2.5 py-1.5 text-xs bg-white" />
-          </div>
-
-          <!-- Dense Queue Table -->
-          <div id="queue-scroll" class="overflow-x-auto max-h-64 overflow-y-auto">
-            <table class="w-full text-left border-collapse text-xs">
-              <thead class="bg-slate-100 text-slate-600 uppercase text-[11px] sticky top-0">
-                <tr>
-                  <th class="px-3 py-2 font-semibold">AWB</th>
-                  <th class="px-3 py-2 font-semibold">Brand</th>
-                  <th class="px-3 py-2 font-semibold">Customer</th>
-                  <th class="px-3 py-2 font-semibold">Reason</th>
-                  <th class="px-3 py-2 font-semibold">Lang</th>
-                  <th class="px-3 py-2 font-semibold">Priority (rule-based)</th>
-                  <th class="px-3 py-2 font-semibold">Attempts</th>
-                  <th class="px-3 py-2 font-semibold">Status</th>
-                </tr>
-              </thead>
-              <tbody id="queue-table-body" class="divide-y divide-slate-200 bg-white"></tbody>
-            </table>
-          </div>
-          <nav aria-label="Queue pagination" class="flex flex-wrap items-center gap-3 border-t border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-600">
-            <span id="queue-range" role="status" class="mr-auto tabular-nums">Showing 0 of 0</span>
-            <label class="flex items-center gap-2" for="queue-page-size">Page size
-              <select id="queue-page-size" class="rounded-md border border-slate-300 bg-white px-2 py-1">
-                <option value="20">20</option>
-                <option value="50" selected>50</option>
-                <option value="100">100</option>
-              </select>
-            </label>
-            <div class="flex gap-1.5">
-              <button type="button" id="queue-prev" disabled class="rounded-md border border-slate-300 bg-white px-3 py-1 font-medium enabled:hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed">Previous</button>
-              <button type="button" id="queue-next" disabled class="rounded-md border border-slate-300 bg-white px-3 py-1 font-medium enabled:hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed">Next</button>
-            </div>
-          </nav>
-        </div>
-
-        <!-- 3-Pane Detail Workspace (Conversation Thread + Shipment/Audit Rail) -->
-        <div id="detail-empty" class="bg-white rounded-lg p-8 border border-slate-200 shadow-sm text-center text-sm text-slate-500">
-          Select any row above to inspect the live conversation thread, TMS write-back ledger, and timeline.
-        </div>
-
-        <div id="detail-panel" class="hidden grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-          <!-- Center Pane: Thread & Takeover -->
-          <div class="xl:col-span-7 bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden flex flex-col">
-            <div class="p-4 border-b border-slate-200 space-y-2.5">
-              <div class="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                  <div class="flex flex-wrap items-center gap-2">
-                    <span id="detail-awb" class="text-base font-bold text-slate-900"></span>
-                    <span id="detail-status" class="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-800"></span>
-                    <span id="detail-lang" class="text-[11px] font-medium px-2 py-0.5 rounded bg-blue-50 text-blue-700"></span>
-                    <span id="detail-resolution-source" class="text-[11px] font-medium px-2 py-0.5 rounded bg-indigo-50 text-indigo-700"></span>
-                  </div>
-                  <p id="detail-meta" class="text-xs text-slate-600 mt-1"></p>
-                </div>
-                <div class="flex flex-wrap items-center gap-2">
-                  <button id="takeover-btn" type="button" class="text-xs font-semibold px-3 py-1.5 rounded-md border transition"></button>
-                  <button id="reminder-btn" type="button" class="text-xs font-semibold px-3 py-1.5 rounded-md bg-amber-600 hover:bg-amber-500 text-white transition">
-                    Send Reminder
-                  </button>
-                  <a id="open-chat-link" href="/chat" target="_blank" rel="noopener noreferrer" class="text-xs font-semibold px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-600 text-white transition">
-                    Open in /chat
-                  </a>
-                </div>
-              </div>
-              <div id="detail-banner" class="hidden text-xs font-medium px-3 py-2 rounded-md"></div>
-            </div>
-
-            <div id="message-thread" class="p-4 space-y-3 h-80 overflow-y-auto bg-slate-50"></div>
-
-            <form id="ops-reply-form" class="p-3 border-t border-slate-200 bg-white flex gap-2">
-              <input id="ops-reply-input" type="text" placeholder="Enable Human Takeover to send a manual ops reply..." class="flex-1 rounded-md border border-slate-300 px-3 py-2 text-xs sm:text-sm disabled:bg-slate-100 disabled:text-slate-400" disabled />
-              <button id="ops-reply-submit" type="submit" class="px-4 py-2 rounded-md bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-medium disabled:opacity-40" disabled>
-                Send
-              </button>
-            </form>
-          </div>
-
-          <!-- Right Rail: Shipment Info, Write-Back Ledger & Timeline -->
-          <div class="xl:col-span-5 space-y-4">
-            <div class="bg-white rounded-lg border border-slate-200 shadow-sm p-4 space-y-2 text-xs">
-              <div class="flex items-center justify-between gap-2">
-                <h3 class="text-sm font-semibold text-slate-800">Shipment &amp; Priority</h3>
-                <span id="detail-priority-pill" class="priority-pill"></span>
-              </div>
-              <p id="detail-priority-reason" class="text-[11px] text-slate-500"></p>
-              <div class="grid grid-cols-2 gap-2 pt-1 border-t border-slate-100">
-                <div><span class="text-slate-500">COD Amount:</span> <span id="detail-cod" class="font-semibold text-slate-800"></span></div>
-                <div><span class="text-slate-500">Masked Phone:</span> <span id="detail-phone" class="font-mono text-slate-800"></span></div>
-                <div><span class="text-slate-500">Pincode:</span> <span id="detail-pincode" class="font-mono text-slate-800"></span></div>
-                <div><span class="text-slate-500">Attempt #:</span> <span id="detail-attempt" class="font-semibold text-slate-800"></span></div>
-              </div>
-              <div class="pt-1">
-                <span class="text-slate-500">Address:</span>
-                <span id="detail-address" class="text-slate-700"></span>
-              </div>
-            </div>
-
-            <div class="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden">
-              <div class="px-4 py-2.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
-                <h3 class="text-xs font-semibold uppercase tracking-wide text-slate-600">TMS Write-Back Ledger</h3>
-                <span id="writebacks-count" class="text-[11px] text-slate-500">0 entries</span>
-              </div>
-              <div id="writebacks-list" class="divide-y divide-slate-200 max-h-44 overflow-y-auto"></div>
-            </div>
-
-            <div class="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden">
-              <div class="px-4 py-2.5 border-b border-slate-200 bg-slate-50">
-                <h3 class="text-xs font-semibold uppercase tracking-wide text-slate-600">Per-Shipment Timeline</h3>
-              </div>
-              <ul id="shipment-timeline" class="divide-y divide-slate-200 max-h-56 overflow-y-auto"></ul>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- VIEW 2: Live Analytics (G1 Cost, Funnel & Breakdowns) -->
-      <section id="view-analytics" class="hidden space-y-4">
-        <div class="bg-indigo-50 border border-indigo-200 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-indigo-900">
-          <div>
-            <span class="font-semibold">Data Scope:</span>
-            <span id="analytics-data-scope">web_chat channel only (eval conversations excluded everywhere)</span>
-          </div>
-          <span class="text-[11px] text-indigo-700">SQL-aggregated • Free tier billed: ₹0.00 • List-price INR shown alongside</span>
-        </div>
-
-        <!-- Unit Economics KPI Strip -->
-        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-5 gap-3">
-          <div class="bg-white rounded-lg p-3.5 border border-slate-200 shadow-sm">
-            <div class="flex items-center justify-between gap-2">
-              <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Cost / Rescued (List)</div>
-              <span id="ue-target-badge" class="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800">&le; ₹10 Target</span>
-            </div>
-            <div id="ue-cost-per-rescued" class="text-xl font-bold mt-1 text-slate-900">₹0.0000</div>
-            <div id="ue-cost-per-rescued-sub" class="text-[11px] text-slate-500 mt-1">Free tier billed: ₹0.00 • LLM only; excludes hosting and messaging (₹10 target is all-in)</div>
-          </div>
-
-          <div class="bg-white rounded-lg p-3.5 border border-slate-200 shadow-sm">
-            <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">LLM List-Price Cost (₹)</div>
-            <div id="ue-total-cost" class="text-xl font-bold mt-1 text-slate-900">₹0.0000</div>
-            <div id="ue-total-cost-sub" class="text-[11px] text-slate-500 mt-1">Free tier billed: ₹0.00 • 0 calls</div>
-          </div>
-
-          <div class="bg-white rounded-lg p-3.5 border border-slate-200 shadow-sm">
-            <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Gemini Tokens &amp; Failures</div>
-            <div id="ue-tokens" class="text-xl font-bold mt-1 text-slate-900">0</div>
-            <div id="ue-tokens-sub" class="text-[11px] text-slate-500 mt-1">0 in / 0 out (candidates+thoughts) • 0 llm_failures</div>
-          </div>
-
-          <div class="bg-white rounded-lg p-3.5 border border-slate-200 shadow-sm">
-            <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Fast-Path Resolution %</div>
-            <div id="ue-deterministic-pct" class="text-xl font-bold mt-1 text-indigo-700">0.0%</div>
-            <div id="ue-deterministic-sub" class="text-[11px] text-slate-500 mt-1">Resolved w/ 0 LlmUsageEvent rows / resolved (0 / 0)</div>
-          </div>
-
-          <div class="bg-white rounded-lg p-3.5 border border-slate-200 shadow-sm">
-            <div class="text-[11px] uppercase tracking-wide text-slate-500 font-medium">Potential RTO Cost Avoided</div>
-            <div id="ue-rto-avoided" class="text-xl font-bold mt-1 text-emerald-700">₹0.00</div>
-            <div id="ue-rto-avoided-sub" class="text-[11px] text-slate-500 mt-1">unverified: counts write-backs, not confirmed deliveries (non-eval ₹175 midpoint)</div>
-          </div>
-        </div>
-
-        <!-- Recovery Funnel Strip -->
-        <div class="bg-white rounded-lg border border-slate-200 shadow-sm p-4">
-          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <h2 class="text-sm font-semibold text-slate-800">Recovery Funnel (web_chat scope only)</h2>
-            <span id="funnel-summary-note" class="text-[11px] text-slate-500"></span>
-          </div>
-          <div id="analytics-funnel-strip" class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5 text-xs"></div>
-        </div>
-
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div class="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden">
-            <div class="px-4 py-3 border-b border-slate-200 bg-slate-50">
-              <h2 class="text-sm font-semibold text-slate-800">Breakdown by NDR Reason Code</h2>
-            </div>
-            <div class="overflow-x-auto">
-              <table class="w-full text-left text-xs border-collapse">
-                <thead class="bg-slate-50 text-slate-500 uppercase text-[11px]">
-                  <tr>
-                    <th class="px-3 py-2">Reason Code</th>
-                    <th class="px-3 py-2">Total</th>
-                    <th class="px-3 py-2">Contacted</th>
-                    <th class="px-3 py-2">Rescued</th>
-                    <th class="px-3 py-2">Rescued %</th>
-                    <th class="px-3 py-2">RTO</th>
-                    <th class="px-3 py-2">Escalated</th>
-                  </tr>
-                </thead>
-                <tbody id="analytics-reason-body" class="divide-y divide-slate-200"></tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="bg-white rounded-lg border border-slate-200 shadow-sm overflow-hidden">
-            <div class="px-4 py-3 border-b border-slate-200 bg-slate-50">
-              <h2 class="text-sm font-semibold text-slate-800">Breakdown by Conversation Language</h2>
-            </div>
-            <div class="overflow-x-auto">
-              <table class="w-full text-left text-xs border-collapse">
-                <thead class="bg-slate-50 text-slate-500 uppercase text-[11px]">
-                  <tr>
-                    <th class="px-3 py-2">Language</th>
-                    <th class="px-3 py-2">Conversations</th>
-                    <th class="px-3 py-2">Rescued</th>
-                    <th class="px-3 py-2">Rescued %</th>
-                    <th class="px-3 py-2">Human Takeover</th>
-                  </tr>
-                </thead>
-                <tbody id="analytics-lang-body" class="divide-y divide-slate-200"></tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- VIEW 3: Integrations & Health -->
-      <section id="view-health" class="hidden grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        <div class="bg-white rounded-lg border border-slate-200 shadow-sm p-4 space-y-2 text-xs">
-          <h3 class="text-sm font-semibold text-slate-800">Database Connectivity</h3>
-          <div>Backend: <span id="health-db-backend" class="font-mono font-semibold text-slate-900">—</span></div>
-          <div>Status (SELECT 1): <span id="health-db-connected" class="font-semibold">—</span></div>
-        </div>
-
-        <div class="bg-white rounded-lg border border-slate-200 shadow-sm p-4 space-y-2 text-xs">
-          <h3 class="text-sm font-semibold text-slate-800">TMS Integration</h3>
-          <div class="break-all">Base URL: <span id="health-tms-url" class="font-mono text-slate-900">—</span></div>
-          <div>API Key Configured: <span id="health-tms-key" class="font-semibold">—</span></div>
-          <div>Poller Enabled: <span id="health-poller" class="font-semibold">—</span></div>
-        </div>
-
-        <div class="bg-white rounded-lg border border-slate-200 shadow-sm p-4 space-y-2 text-xs">
-          <h3 class="text-sm font-semibold text-slate-800">LLM &amp; Eval Hooks</h3>
-          <div>Model: <span id="health-llm-model" class="font-mono font-semibold text-slate-900">—</span></div>
-          <div>LLM Key Configured: <span id="health-llm-key" class="font-semibold">—</span></div>
-          <div>Eval Hooks Enabled: <span id="health-eval-hooks" class="font-semibold">—</span></div>
-        </div>
-
-        <div class="md:col-span-2 lg:col-span-3 bg-white rounded-lg border border-slate-200 shadow-sm p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div class="space-y-1">
-            <div class="font-semibold text-slate-800">Webhook &amp; Developer Links</div>
-            <div class="flex flex-wrap items-center gap-2">
-              <code id="health-webhook-url" class="bg-slate-100 px-2 py-1 rounded text-slate-800">/api/webhooks/ndr</code>
-              <button id="copy-webhook-btn" type="button" class="px-2.5 py-1 rounded border border-slate-300 hover:bg-slate-100 text-slate-700 font-medium">
-                Copy Webhook URL
-              </button>
-              <span id="copy-webhook-msg" class="text-emerald-700 font-medium"></span>
-            </div>
-          </div>
-          <div class="flex items-center gap-2">
-            <a id="health-docs-link" href="/docs" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-md border border-slate-300 hover:bg-slate-100 text-slate-800 font-medium">
-              OpenAPI /docs
-            </a>
-            <a href="/chat" target="_blank" rel="noopener noreferrer" class="px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white font-medium">
-              Customer Chat Simulator
-            </a>
-          </div>
-        </div>
-      </section>
-    </main>
+      <div class="filters">
+        <label class="search"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6"/></svg><input type="search" id="filter-search" placeholder="Search AWB or customer" aria-label="Search AWB or customer"></label>
+        <select id="filter-reason" aria-label="Reason">
+          <option value="">All reasons</option>
+          <option value="CUSTOMER_NOT_REACHABLE">Customer not reachable</option>
+          <option value="ADDRESS_ISSUE">Address issue</option>
+          <option value="FUTURE_DELIVERY_REQUESTED">Future delivery requested</option>
+          <option value="CUSTOMER_REFUSED">Customer refused</option>
+          <option value="COD_NOT_READY">COD not ready</option>
+        </select>
+        <select id="filter-language" aria-label="Language">
+          <option value="">All languages</option><option value="en">English</option><option value="hinglish">Hinglish</option><option value="hi">Hindi</option><option value="ta">Tamil</option>
+        </select>
+        <select id="filter-brand" aria-label="Brand"><option value="">All brands</option></select>
+      </div>
+      <div id="queue-scroll" class="scroll">
+        <table aria-label="NDR conversations">
+          <thead><tr><th>AWB</th><th>Brand</th><th>Customer</th><th>Reason</th><th>Language</th><th>Priority <small>Rule-based</small></th><th>Attempts</th><th>Status</th></tr></thead>
+          <tbody id="queue-table-body"></tbody>
+        </table>
+      </div>
+      <footer><span id="queue-range" aria-live="polite">Showing 0 of 0</span>
+        <label>Rows <select id="queue-page-size"><option value="20">20</option><option value="50" selected>50</option><option value="100">100</option></select></label>
+        <button id="queue-prev" disabled>Previous</button><button id="queue-next" disabled>Next</button>
+      </footer>
+    </div>
+  </section>
+  <section id="view-analytics" class="hidden">
+    <div class="kpis">
+      <article><div>Recovery Rate<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 20V9m7 11V4m7 16v-7"/></svg></div><strong id="rate">—</strong><small id="rate-sub">Of contacted shipments</small></article>
+      <article><div>Rescued Shipments<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M8 12l3 3 5-6"/></svg></div><strong id="rescues">—</strong><small id="rescues-sub">Verified write-backs</small></article>
+      <article><div>Median Resolution Time<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2"/></svg></div><strong id="median">—</strong><small id="median-sub"></small></article>
+      <article><div>₹ Cost / Rescued<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 4h14M5 9h14M6 4h4a5 5 0 0 1 0 10H6l8 7"/></svg></div><strong id="cost">—</strong><small id="cost-sub"></small></article>
+    </div>
+    <article class="panel inset">
+      <h2>Shipment outcomes</h2>
+      <p id="analytics-data-scope"></p>
+      <div id="progression"></div>
+      <div id="outcomes"></div>
+    </article>
+    <div class="pair">
+      <article class="panel"><h2>Recovery by Failure Reason</h2>
+        <div class="scroll"><table><thead><tr><th>Reason</th><th>Total</th><th>Contacted</th><th>Rescued</th><th>Rate</th><th>RTO</th><th>Ops</th></tr></thead><tbody id="analytics-reason-body"></tbody></table></div>
+      </article>
+      <article class="panel"><h2>Recovery by Language</h2>
+        <div class="scroll"><table><thead><tr><th>Language</th><th>Chats</th><th>Rescued</th><th>Rate</th><th>Takeover</th></tr></thead><tbody id="analytics-lang-body"></tbody></table></div>
+      </article>
+    </div>
+    <details class="panel"><summary>AI Usage &amp; Cost Details</summary><dl id="economics"></dl></details>
+  </section>
+  <section id="view-health" class="hidden">
+    <article class="panel inset"><h2>Operations status</h2>
+      <p>Configuration reflects saved settings. Only the database runs a connectivity check.</p>
+      <div class="service"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7l9-5 9 5v10l-9 5-9-5z M3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"/></svg><div>TMS Connection<small id="health-tms-url"></small></div><span id="health-tms-key">—</span></div>
+      <div class="service"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 12h5l3-9 5 18 3-9h4"/></svg><div>AI Agent<small>Gemini classification</small></div><span id="health-llm-key">—</span></div>
+      <div class="service"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6a9 4 0 1 0 18 0 9 4 0 1 0-18 0v12a9 4 0 0 0 18 0V6M3 12a9 4 0 0 0 18 0"/></svg><div>Database &amp; Storage<small id="health-db-backend"></small></div><span id="health-db-connected">—</span></div>
+    </article>
+    <details class="panel"><summary>Developer Settings</summary>
+      <dl>
+        <dt>Webhook</dt><dd>POST <code id="health-webhook-url"></code> <button id="copy-webhook-btn" disabled>Copy</button> <span id="copy-webhook-msg" role="status"></span></dd>
+        <dt>Evaluation hooks · /api/eval/*</dt><dd id="health-eval-hooks">—</dd>
+        <dt>Polling</dt><dd id="health-poller">—</dd>
+        <dt>Model</dt><dd id="health-llm-model">—</dd>
+        <dt>OpenAPI</dt><dd><a id="health-docs-link" target="_blank" rel="noopener">API documentation ↗</a></dd>
+      </dl>
+    </details>
+  </section>
+</main>
+<dialog id="drawer" aria-labelledby="detail-awb">
+  <div class="drawer-head"><h2 id="detail-awb">Shipment</h2><button id="close-case" aria-label="Close case" autofocus>×</button></div>
+  <p id="detail-empty" role="status">Loading case…</p>
+  <div id="detail-panel" class="hidden">
+    <div class="case-meta">
+      <strong id="detail-meta"></strong>
+      <p><span id="detail-phone"></span> · <span id="detail-cod"></span> · <span id="detail-lang"></span></p>
+      <div class="line"><span id="detail-priority-pill"></span><span id="detail-status" class="pill"></span><a id="open-chat-link" target="_blank" rel="noopener">Open in /chat ↗</a></div>
+      <details><summary>Shipment details</summary>
+        <dl><dt>Attempt</dt><dd id="detail-attempt"></dd><dt>Address</dt><dd id="detail-address"></dd><dt>Priority rule</dt><dd id="detail-priority-reason"></dd><dt>Resolution</dt><dd id="detail-resolution-source"></dd></dl>
+      </details>
+      <div class="line"><button id="takeover-btn"></button><button id="reminder-btn">Send Reminder</button></div>
+      <p id="detail-banner" role="status"></p>
+    </div>
+    <div class="tabs" aria-label="Case views">
+      <button data-pane="thread" class="active">Conversation</button>
+      <button data-pane="history">Timeline</button>
+      <button data-pane="audit">Write-Back Audit</button>
+    </div>
+    <div id="thread" class="pane">
+      <div id="message-thread"></div>
+      <form id="ops-reply-form"><input id="ops-reply-input" aria-label="Ops reply" disabled><button id="ops-reply-submit" class="primary" disabled>Send</button></form>
+    </div>
+    <ol id="history" class="pane hidden"></ol>
+    <div id="audit" class="pane hidden"></div>
   </div>
-
-  <script src="/static/js/ops.js"></script>
+</dialog>
+<script src="/static/js/ops.js"></script>
 </body>
 </html>

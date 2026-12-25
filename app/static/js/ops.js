@@ -22,9 +22,17 @@
     }
   }
 
+  const drawer = el("drawer");
+  let detailRequest = 0;
+  const pendingActions = new Set();
+  let errorTimer;
+
   function showError(message) {
     const banner = el("error-banner");
+    (drawer.open ? drawer : el("sync-status").parentNode).prepend(banner);
     el("error-banner-text").textContent = message;
+    clearTimeout(errorTimer);
+    errorTimer = setTimeout(clearError, 7000);
     banner.classList.remove("hidden");
   }
 
@@ -55,18 +63,6 @@
     }
   }
 
-  function priorityClass(tier) {
-    if (tier === "high") return "priority-pill priority-high";
-    if (tier === "medium") return "priority-pill priority-medium";
-    return "priority-pill priority-low";
-  }
-
-  function priorityLabel(tier) {
-    if (tier === "high") return "High";
-    if (tier === "medium") return "Medium";
-    return "Low";
-  }
-
   async function apiFetch(url, options) {
     const resp = await fetch(
       url,
@@ -87,7 +83,9 @@
 
   function setNav(navName) {
     activeNav = navName;
+    el("page-title").textContent = document.querySelector('[data-nav="' + navName + '"]').textContent;
     document.querySelectorAll("[data-nav]").forEach((btn) => {
+      btn.setAttribute("aria-current", btn.dataset.nav === navName ? "page" : "false");
       btn.classList.toggle("active", btn.getAttribute("data-nav") === navName);
     });
     el("view-queue").classList.toggle("hidden", navName !== "queue");
@@ -112,342 +110,201 @@
     select.value = prev;
   }
 
+  const languages = { en: "English", hinglish: "Hinglish", hi: "Hindi", ta: "Tamil" };
+  const reasons = {
+    CUSTOMER_NOT_REACHABLE: "Customer not reachable",
+    ADDRESS_ISSUE: "Address issue",
+    FUTURE_DELIVERY_REQUESTED: "Future delivery requested",
+    CUSTOMER_REFUSED: "Customer refused",
+    COD_NOT_READY: "COD not ready"
+  };
+  const label = value => value ? value.charAt(0).toUpperCase() + value.slice(1).replaceAll("_", " ") : "—";
+  const number = value => Number.isFinite(value) ? value.toLocaleString("en-IN") : "—";
+  const pct = value => Number.isFinite(value) ? value.toFixed(1) + "%" : "—";
+  const money = value => Number.isFinite(value) ? "₹" + value.toFixed(4) : "—";
+  const put = (id, value) => { el(id).textContent = value ?? "—"; };
+
+  function append(parent, tag, text, style) {
+    const node = document.createElement(tag);
+    if (style) node.className = style;
+    if (text != null) node.textContent = text;
+    parent.appendChild(node);
+    return node;
+  }
+
+  function priority(node, data) {
+    node.textContent = label(data.rto_risk);
+    node.className = "priority-pill priority-" + data.rto_risk;
+    node.title = data.rto_risk_reason || "";
+  }
+
+  function status(node, ship, conv) {
+    const code = ship.status || conv.state;
+    const styles = { rescued: "good", escalated_ops: "attention", rto_confirmed: "warn", human_takeover: "owned" };
+    node.className = "pill " + (styles[code] || "");
+    node.textContent = code === "rto_confirmed" ? "RTO confirmed" : label(code);
+    if (conv.human_takeover && code !== "human_takeover") node.textContent += " · Ops";
+    node.title = label(conv.state);
+  }
+
   async function loadMetrics() {
-    const m = await apiFetch("/api/ops/metrics");
-    el("metric-contacted").textContent = String(m.contacted ?? 0);
-    el("metric-contacted-sub").textContent = (m.total_shipments ?? 0) + " shipments";
-    el("metric-resolved").textContent = String(m.resolved ?? 0);
-    el("metric-rescued-pct").textContent = Number(m.rescued_pct ?? 0).toFixed(1) + "%";
-    el("metric-rescued-sub").textContent = (m.rescued ?? 0) + " / " + (m.contacted ?? 0) + " contacted";
-    el("metric-rto").textContent = String(m.rto_confirmed ?? 0);
-    el("metric-opted-out").textContent = String(m.opted_out ?? 0);
-    el("metric-escalated").textContent = String(m.escalated_ops ?? 0);
-    el("metric-median-resolve").textContent = formatDuration(m.median_time_to_resolve_seconds);
+    const [m, action] = await Promise.all([
+      apiFetch("/api/ops/metrics"),
+      apiFetch("/api/ops/conversations?bucket=action&limit=1&offset=0")
+    ]);
+    put("metric-contacted", number(m.contacted));
+    put("metric-contacted-sub", number(m.total_shipments) + " total shipments");
+    put("metric-action", number(action.total));
+    put("metric-rescued", number(m.rescued));
+    put("metric-rescued-sub", pct(m.rescued_pct) + " of contacted");
+    put("metric-closures", number(m.rto_confirmed) + " / " + number(m.opted_out));
   }
 
   function renderQueueTable(data) {
-    const tbody = el("queue-table-body");
-    clearChildren(tbody);
-    const conversations = Array.isArray(data.conversations) ? data.conversations : [];
-    updateBrandOptions(conversations);
-    el("conversation-count").textContent =
-      conversations.length + " of " + (data.total ?? conversations.length);
-
-    if (conversations.length === 0) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 8;
-      td.className = "px-4 py-6 text-center text-slate-500";
-      td.textContent = "No conversations match the current queue bucket and filters.";
-      tr.appendChild(td);
-      tbody.appendChild(tr);
-      return;
+    const body = el("queue-table-body");
+    body.replaceChildren();
+    updateBrandOptions(data.conversations);
+    if (!data.conversations.length) {
+      append(append(body, "tr"), "td", "No conversations match these filters.").colSpan = 8;
     }
-
-    conversations.forEach((item) => {
-      const ship = item.shipment || {};
-      const tr = document.createElement("tr");
-      tr.className =
-        "queue-row hover:bg-slate-50 cursor-pointer transition " +
-        (item.id === selectedConversationId ? "selected" : "");
-
-      const tdAwb = document.createElement("td");
-      tdAwb.className = "px-3 py-2 font-mono font-semibold text-slate-900 whitespace-nowrap";
-      tdAwb.textContent = ship.awb || item.awb;
-
-      const tdBrand = document.createElement("td");
-      tdBrand.className = "px-3 py-2 text-slate-700";
-      tdBrand.textContent = ship.brand || "—";
-
-      const tdCust = document.createElement("td");
-      tdCust.className = "px-3 py-2 text-slate-700";
-      tdCust.textContent = ship.customer_name || "Customer";
-
-      const tdReason = document.createElement("td");
-      tdReason.className = "px-3 py-2 text-slate-600";
-      tdReason.textContent = ship.reason_code || "";
-
-      const tdLang = document.createElement("td");
-      tdLang.className = "px-3 py-2";
-      const langBadge = document.createElement("span");
-      langBadge.className = "px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 font-medium";
-      langBadge.textContent = item.language || "en";
-      tdLang.appendChild(langBadge);
-
-      const tdPriority = document.createElement("td");
-      tdPriority.className = "px-3 py-2";
-      const pill = document.createElement("span");
-      pill.className = priorityClass(item.rto_risk);
-      pill.textContent = priorityLabel(item.rto_risk);
-      if (item.rto_risk_reason) {
-        pill.title = item.rto_risk_reason;
+    for (const item of data.conversations) {
+      const ship = item.shipment;
+      const row = append(body, "tr", null, "queue-row");
+      row.tabIndex = 0;
+      row.dataset.id = item.id;
+      row.setAttribute("aria-haspopup", "dialog");
+      row.classList.toggle("selected", item.id === selectedConversationId);
+      for (const value of [ship.awb, ship.brand, ship.customer_name,
+        reasons[ship.reason_code] || ship.reason_code, languages[item.language] || item.language]) {
+        append(row, "td", value || "—");
       }
-      tdPriority.appendChild(pill);
-
-      const tdAttempts = document.createElement("td");
-      tdAttempts.className = "px-3 py-2 text-center text-slate-700";
-      tdAttempts.textContent = String(ship.attempt_no ?? 1);
-
-      const tdStatus = document.createElement("td");
-      tdStatus.className = "px-3 py-2 whitespace-nowrap";
-      const stBadge = document.createElement("span");
-      stBadge.className = "px-2 py-0.5 rounded-full bg-slate-100 text-slate-800 font-semibold";
-      stBadge.textContent = ship.status || item.state;
-      tdStatus.appendChild(stBadge);
-
-      if (item.human_takeover) {
-        const tk = document.createElement("span");
-        tk.className = "ml-1 px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 font-semibold text-[10px]";
-        tk.textContent = "OPS";
-        tdStatus.appendChild(tk);
-      }
-
-      tr.appendChild(tdAwb);
-      tr.appendChild(tdBrand);
-      tr.appendChild(tdCust);
-      tr.appendChild(tdReason);
-      tr.appendChild(tdLang);
-      tr.appendChild(tdPriority);
-      tr.appendChild(tdAttempts);
-      tr.appendChild(tdStatus);
-
-      tr.addEventListener("click", () => {
-        selectedConversationId = item.id;
-        renderQueueTable(data);
-        loadConversationDetail(item.id).catch((err) => showError(err.message));
+      priority(append(append(row, "td"), "span"), item);
+      append(row, "td", number(ship.attempt_no));
+      status(append(append(row, "td"), "span"), ship, item);
+      row.addEventListener("click", () => openCase(row));
+      row.addEventListener("keydown", event => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          openCase(row);
+        }
       });
-      tbody.appendChild(tr);
+    }
+  }
+
+  function selectPane(id) {
+    drawer.querySelectorAll("[data-pane]").forEach(button => {
+      const active = button.dataset.pane === id;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", String(active));
+      el(button.dataset.pane).classList.toggle("hidden", !active);
     });
   }
 
+  function openCase(row) {
+    selectedConversationId = row.dataset.id;
+    row.classList.add("selected");
+    clearError();
+    put("detail-awb", row.cells[0].textContent);
+    put("detail-empty", "Loading case…");
+    el("detail-empty").classList.remove("hidden");
+    el("detail-panel").classList.add("hidden");
+    el("ops-reply-input").value = "";
+    drawer.querySelector("details").open = false;
+    selectPane("thread");
+    drawer.showModal();
+    drawer.scrollTop = 0;
+    loadConversationDetail(selectedConversationId).catch(err => put("detail-empty", err.message));
+  }
+
+  drawer.querySelectorAll("[data-pane]").forEach(button => {
+    button.addEventListener("click", () => selectPane(button.dataset.pane));
+  });
+  el("close-case").addEventListener("click", () => drawer.close());
+  drawer.addEventListener("click", event => {
+    if (event.target === drawer && event.clientX < drawer.getBoundingClientRect().left) drawer.close();
+  });
+  drawer.addEventListener("close", () => {
+    ++detailRequest;
+    currentDetail = selectedConversationId = null;
+    clearError();
+    const row = document.querySelector(".queue-row.selected");
+    if (row) {
+      row.classList.remove("selected");
+      row.focus({ preventScroll: true });
+    }
+  });
+
   function renderDetail(detail) {
+    const firstLoad = !currentDetail;
     currentDetail = detail;
     el("detail-empty").classList.add("hidden");
     el("detail-panel").classList.remove("hidden");
+    const { conversation: conv, shipment: ship } = detail;
+    put("detail-awb", ship.awb);
+    put("detail-meta", [ship.brand, ship.customer_name, reasons[ship.reason_code] || ship.reason_code].filter(Boolean).join(" · "));
+    put("detail-phone", ship.customer_phone);
+    put("detail-cod", [ship.payment_mode, ship.cod_amount == null ? null : "₹" + ship.cod_amount].filter(Boolean).join(" ") || "—");
+    put("detail-lang", languages[conv.language] || conv.language);
+    put("detail-attempt", ship.attempt_no);
+    put("detail-address", [ship.address_line1, ship.address_landmark, ship.address_city, ship.address_pincode].filter(Boolean).join(", ") || "—");
+    put("detail-resolution-source", label(detail.resolution_source || conv.resolution_source));
+    priority(el("detail-priority-pill"), detail);
+    put("detail-priority-reason", detail.rto_risk_reason);
+    status(el("detail-status"), ship, conv);
+    const chat = conv.channel === "web_chat";
+    el("open-chat-link").hidden = !chat;
+    el("open-chat-link").href = "/chat?conversation_id=" + encodeURIComponent(conv.id);
+    const stopped = conv.opted_out || ship.status === "opted_out";
+    const closed = stopped || TERMINAL_STATES.has(conv.state) || !chat;
+    const owned = conv.human_takeover;
+    const escalated = conv.state === "escalated_ops";
+    const takeover = el("takeover-btn");
+    takeover.textContent = owned ? "Release Takeover" : "Enable Human Takeover";
+    takeover.setAttribute("aria-pressed", String(Boolean(owned)));
+    const pending = pendingActions.has(conv.id);
+    takeover.disabled = closed || pending;
+    el("reminder-btn").disabled = closed || owned || escalated || pending;
+    el("detail-banner").classList.toggle("blocked", Boolean(stopped));
+    put("detail-banner", stopped ? "Customer opted out (STOP). Replies and reminders are disabled."
+      : closed ? "This conversation is closed."
+      : owned ? "Human takeover is active. Automated replies and reminders are paused."
+      : escalated ? "Escalated to Ops. Enable Human Takeover to reply." : "");
+    const input = el("ops-reply-input");
+    input.disabled = el("ops-reply-submit").disabled = closed || !owned || pending;
+    input.placeholder = closed ? "Replies disabled" : owned ? "Type an Ops reply…" : "Enable Human Takeover to reply";
 
-    const conv = detail.conversation;
-    const ship = detail.shipment;
-
-    el("detail-awb").textContent = ship.awb;
-    el("detail-status").textContent = ship.status + " (" + conv.state + ")";
-    el("detail-lang").textContent = conv.language;
-    el("detail-resolution-source").textContent =
-      "Source: " + (detail.resolution_source || conv.resolution_source || "pending");
-    el("detail-meta").textContent =
-      (ship.brand || "Dellivery") +
-      " • " +
-      ship.reason_code +
-      " • " +
-      (ship.customer_name || "Customer");
-
-    const priorityTier = detail.rto_risk || conv.rto_risk || "low";
-    const priorityRule = detail.rto_risk_reason || conv.rto_risk_reason || "";
-    const pPill = el("detail-priority-pill");
-    pPill.className = priorityClass(priorityTier);
-    pPill.textContent = "Priority: " + priorityLabel(priorityTier);
-    pPill.title = priorityRule;
-    el("detail-priority-reason").textContent = priorityRule;
-
-    el("detail-cod").textContent =
-      ship.cod_amount !== null && ship.cod_amount !== undefined
-        ? "Rs " + ship.cod_amount + " (" + (ship.payment_mode || "COD") + ")"
-        : ship.payment_mode || "COD";
-    el("detail-phone").textContent = ship.customer_phone || "—";
-    el("detail-pincode").textContent = ship.address_pincode || "—";
-    el("detail-attempt").textContent = String(ship.attempt_no ?? 1);
-
-    const addrParts = [
-      ship.address_line1,
-      ship.address_landmark,
-      ship.address_city,
-      ship.address_pincode,
-    ].filter(Boolean);
-    el("detail-address").textContent = addrParts.length ? addrParts.join(", ") : "—";
-
-    const chatLink = el("open-chat-link");
-    if (conv.channel === "web_chat") {
-      chatLink.href = "/chat?conversation_id=" + encodeURIComponent(conv.id);
-      chatLink.classList.remove("hidden");
-    } else {
-      chatLink.href = "#";
-      chatLink.classList.add("hidden");
-    }
-
-    const isOptedOut = Boolean(conv.opted_out || ship.status === "opted_out");
-    const isTerminal = TERMINAL_STATES.has(conv.state);
-
-    const takeoverBtn = el("takeover-btn");
-    if (conv.human_takeover) {
-      takeoverBtn.textContent = "Release Takeover";
-      takeoverBtn.className =
-        "text-xs font-semibold px-3 py-1.5 rounded-md border border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-500 transition";
-    } else {
-      takeoverBtn.textContent = "Enable Human Takeover";
-      takeoverBtn.className =
-        "text-xs font-semibold px-3 py-1.5 rounded-md border border-slate-300 bg-white text-slate-800 hover:bg-slate-100 transition";
-    }
-    takeoverBtn.disabled = isOptedOut || isTerminal;
-    takeoverBtn.classList.toggle("opacity-40", takeoverBtn.disabled);
-
-    const reminderBtn = el("reminder-btn");
-    reminderBtn.disabled =
-      isOptedOut ||
-      isTerminal ||
-      conv.state === "escalated_ops" ||
-      conv.channel !== "web_chat" ||
-      Boolean(conv.human_takeover);
-    reminderBtn.classList.toggle("opacity-40", reminderBtn.disabled);
-
-    const banner = el("detail-banner");
-    if (isOptedOut) {
-      banner.textContent = "Customer opted out (STOP). Outbound messages and reminders are permanently disabled.";
-      banner.className =
-        "text-xs font-medium px-3 py-2 rounded-md bg-rose-50 text-rose-800 border border-rose-200";
-      banner.classList.remove("hidden");
-    } else if (conv.human_takeover && !isTerminal) {
-      banner.textContent = "Human Takeover is ACTIVE. AI auto-replies and automated reminders are paused.";
-      banner.className =
-        "text-xs font-medium px-3 py-2 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200";
-      banner.classList.remove("hidden");
-    } else if (conv.state === "escalated_ops") {
-      banner.textContent = "Escalated to Ops. Enable Human Takeover to reply manually.";
-      banner.className =
-        "text-xs font-medium px-3 py-2 rounded-md bg-amber-50 text-amber-800 border border-amber-200";
-      banner.classList.remove("hidden");
-    } else {
-      banner.classList.add("hidden");
-    }
-
-    const replyInput = el("ops-reply-input");
-    const replySubmit = el("ops-reply-submit");
-    const canReply = Boolean(conv.human_takeover) && !isOptedOut && !isTerminal;
-    replyInput.disabled = !canReply;
-    replySubmit.disabled = !canReply;
-    replyInput.placeholder = isOptedOut
-      ? "Blocked: customer opted out"
-      : isTerminal
-      ? "Conversation closed (" + conv.state + ")"
-      : conv.human_takeover
-      ? "Type manual ops reply..."
-      : "Enable Human Takeover to send a manual ops reply...";
-
-    // Render message thread strictly via textContent
     const thread = el("message-thread");
-    clearChildren(thread);
-    (detail.messages || []).forEach((msg) => {
-      const wrapper = document.createElement("div");
-      const isCustomer = msg.sender === "customer";
-      wrapper.className = "flex flex-col " + (isCustomer ? "items-start" : "items-end");
-
-      const bubble = document.createElement("div");
-      bubble.className =
-        "max-w-[82%] rounded-lg px-3 py-2 text-xs sm:text-sm shadow-sm " +
-        (isCustomer
-          ? "bg-white border border-slate-200 text-slate-900"
-          : msg.sender === "human_ops"
-          ? "bg-indigo-600 text-white"
-          : "bg-emerald-600 text-white");
-
-      const roleLabel = document.createElement("div");
-      roleLabel.className = "text-[10px] font-semibold uppercase opacity-80 mb-0.5";
-      roleLabel.textContent = msg.sender;
-
-      const bodyText = document.createElement("div");
-      bodyText.className = "whitespace-pre-wrap break-words";
-      bodyText.textContent = msg.text;
-
-      const ts = document.createElement("div");
-      ts.className = "text-[10px] opacity-75 mt-1 text-right";
-      ts.textContent = formatTimestamp(msg.created_at);
-
-      bubble.appendChild(roleLabel);
-      bubble.appendChild(bodyText);
-      bubble.appendChild(ts);
-      wrapper.appendChild(bubble);
-      thread.appendChild(wrapper);
-    });
-    thread.scrollTop = thread.scrollHeight;
-
-    // Render TMS Write-Back Ledger cards strictly via textContent
-    const wbList = el("writebacks-list");
-    clearChildren(wbList);
-    const writebacks = Array.isArray(detail.writebacks) ? detail.writebacks : [];
-    el("writebacks-count").textContent = writebacks.length + " entries";
-    if (writebacks.length === 0) {
-      const emptyWb = document.createElement("div");
-      emptyWb.className = "p-3 text-xs text-slate-400";
-      emptyWb.textContent = "No TMS write-back intents recorded yet.";
-      wbList.appendChild(emptyWb);
-    } else {
-      writebacks.forEach((wb) => {
-        const card = document.createElement("div");
-        card.className = "p-3 text-xs space-y-1";
-
-        const top = document.createElement("div");
-        top.className = "flex items-center justify-between gap-2";
-
-        const intentEl = document.createElement("span");
-        intentEl.className = "font-semibold text-slate-800";
-        intentEl.textContent = wb.intent_type;
-
-        const stEl = document.createElement("span");
-        stEl.className =
-          "px-2 py-0.5 rounded-full text-[11px] font-semibold " +
-          (wb.status === "succeeded"
-            ? "bg-emerald-100 text-emerald-800"
-            : wb.status === "pending"
-            ? "bg-amber-100 text-amber-800"
-            : "bg-rose-100 text-rose-800");
-        stEl.textContent =
-          wb.status + (wb.response_status ? " (" + wb.response_status + ")" : "");
-
-        top.appendChild(intentEl);
-        top.appendChild(stEl);
-
-        const keyLine = document.createElement("div");
-        keyLine.className = "font-mono text-[11px] text-slate-600 break-all";
-        keyLine.textContent = "Idempotency-Key: " + wb.idempotency_key;
-
-        const metaLine = document.createElement("div");
-        metaLine.className = "text-[11px] text-slate-400";
-        metaLine.textContent =
-          "Attempts: " + (wb.attempts ?? 0) + " • " + formatTimestamp(wb.updated_at);
-
-        card.appendChild(top);
-        card.appendChild(keyLine);
-        card.appendChild(metaLine);
-        wbList.appendChild(card);
-      });
+    const follow = firstLoad || thread.scrollHeight - thread.scrollTop - thread.clientHeight < 32;
+    const senders = { customer: "Customer", agent: "AI Agent", human_ops: "Ops", system: "System" };
+    thread.replaceChildren();
+    for (const message of detail.messages) {
+      const bubble = append(thread, "div", null, "bubble " + message.sender);
+      append(bubble, "b", senders[message.sender] || label(message.sender));
+      append(bubble, "div", message.text);
+      if (message.created_at) append(bubble, "time", formatTimestamp(message.created_at));
     }
+    if (follow) thread.scrollTop = thread.scrollHeight;
 
-    // Render Timeline strictly via textContent
-    const timelineEl = el("shipment-timeline");
-    clearChildren(timelineEl);
-    (detail.timeline || []).forEach((ev) => {
-      const li = document.createElement("li");
-      li.className = "px-3 py-2 text-xs flex items-start justify-between gap-2";
-
-      const left = document.createElement("div");
-      const typeBadge = document.createElement("span");
-      typeBadge.className =
-        "inline-block font-mono font-semibold text-slate-700 bg-slate-100 px-1.5 py-0.5 rounded mr-1.5";
-      typeBadge.textContent = ev.event_type;
-
-      const summarySpan = document.createElement("span");
-      summarySpan.className = "text-slate-800";
-      summarySpan.textContent = ev.summary;
-
-      left.appendChild(typeBadge);
-      left.appendChild(summarySpan);
-
-      const right = document.createElement("span");
-      right.className = "text-[11px] text-slate-400 whitespace-nowrap";
-      right.textContent = formatTimestamp(ev.created_at);
-
-      li.appendChild(left);
-      li.appendChild(right);
-      timelineEl.appendChild(li);
-    });
+    const history = el("history");
+    history.replaceChildren();
+    const events = [...detail.timeline].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at));
+    if (!events.length) append(history, "li", "No timeline events recorded.");
+    for (const event of events) {
+      const row = append(history, "li");
+      append(row, "b", event.summary || event.event_type);
+      append(row, "small", event.event_type);
+      append(row, "time", formatTimestamp(event.created_at));
+    }
+    const audit = el("audit");
+    audit.replaceChildren();
+    if (!detail.writebacks.length) append(audit, "article", "No write-backs recorded.");
+    for (const entry of detail.writebacks) {
+      const row = append(audit, "article");
+      append(row, "strong", entry.intent_type + " · " + entry.status);
+      append(row, "p", "HTTP " + (entry.response_status ?? "—") + " · Attempts " + number(entry.attempts));
+      append(row, "code", "Idempotency-Key: " + entry.idempotency_key);
+      append(row, "time", formatTimestamp(entry.updated_at));
+    }
   }
 
   async function loadQueue() {
@@ -500,223 +357,110 @@
 
   async function loadConversationDetail(conversationId) {
     if (!conversationId) return;
+    const request = ++detailRequest;
     const detail = await apiFetch(
       "/api/ops/conversations/" + encodeURIComponent(conversationId)
     );
-    renderDetail(detail);
+    if (request === detailRequest && conversationId === selectedConversationId && drawer.open) renderDetail(detail);
+  }
+
+  function breakdown(id, rows, fields) {
+    const body = el(id);
+    body.replaceChildren();
+    if (!rows.length) append(append(body, "tr"), "td", "No records yet.").colSpan = fields.length;
+    for (const row of rows) {
+      const tr = append(body, "tr");
+      for (const field of fields) {
+        const value = row[field];
+        append(tr, "td", field === "rescued_pct" ? pct(value)
+          : field === "reason_code" ? reasons[value] || value
+          : field === "language" ? languages[value] || value : number(value));
+      }
+    }
   }
 
   async function loadAnalytics() {
     const data = await apiFetch("/api/ops/analytics");
-    const scopeEl = el("analytics-data-scope");
-    if (scopeEl) {
-      scopeEl.textContent =
-        (data.data_scope || "web_chat_only") +
-        " — Ops metrics & analytics exclude /api/eval/* conversations everywhere";
+    const { funnel: f, unit_economics: u } = data;
+    put("rate", pct(f.rescued_pct));
+    put("rescues", number(f.rescued));
+    put("median", formatDuration(f.median_time_to_resolve_seconds));
+    put("cost", f.rescued > 0 ? money(u.cost_per_rescued_inr) : "—");
+    put("cost-sub", "LLM only · All-in target ≤ ₹" + number(u.target_cost_per_rescued_inr));
+    put("analytics-data-scope", data.data_scope === "web_chat_only"
+      ? "Web chat only · Evaluation runs excluded" : data.data_scope);
+    const stages = el("progression");
+    stages.replaceChildren();
+    for (const [name, value] of [["Total NDRs", f.total_shipments], ["Contacted", f.contacted], ["Replied", f.replied]]) {
+      append(append(stages, "div", name), "strong", number(value));
     }
-
-    const ue = data.unit_economics || {};
-    const costPerRescued = Number(ue.cost_per_rescued_inr || 0);
-    const totalCost = Number(ue.llm_list_price_cost_inr ?? ue.total_cost_inr ?? 0);
-    const targetCost = Number(ue.target_cost_per_rescued_inr || 10);
-
-    el("ue-cost-per-rescued").textContent = "₹" + costPerRescued.toFixed(4);
-    const badge = el("ue-target-badge");
-    if (costPerRescued <= targetCost) {
-      badge.textContent = "≤ ₹" + targetCost + " Target";
-      badge.className =
-        "text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800";
-    } else {
-      badge.textContent = "> ₹" + targetCost + " Over";
-      badge.className =
-        "text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800";
-    }
-    el("ue-cost-per-rescued-sub").textContent =
-      "Free tier billed: ₹" +
-      Number(ue.free_tier_cost_per_rescued_inr || 0).toFixed(2) +
-      " • " +
-      (ue.cost_per_rescued_note ||
-        "LLM only; excludes hosting and messaging (₹10 target is all-in)");
-
-    el("ue-total-cost").textContent = "₹" + totalCost.toFixed(4);
-    el("ue-total-cost-sub").textContent =
-      "Free tier billed: ₹" +
-      Number(ue.free_tier_billed_inr || 0).toFixed(2) +
-      " • " +
-      String(ue.total_llm_calls || 0) +
-      " LLM calls";
-
-    el("ue-tokens").textContent = String(ue.total_tokens || 0);
-    el("ue-tokens-sub").textContent =
-      String(ue.total_prompt_tokens || 0) +
-      " in / " +
-      String(ue.total_completion_tokens || 0) +
-      " out (candidates+thoughts) • " +
-      String(ue.llm_failures || 0) +
-      " llm_failures";
-
-    el("ue-deterministic-pct").textContent =
-      Number(ue.deterministic_resolution_pct || 0).toFixed(1) + "%";
-    el("ue-deterministic-sub").textContent =
-      "0 LlmUsageEvent resolved / resolved (" +
-      String(ue.deterministic_resolved_conversations || 0) +
-      " / " +
-      String(ue.resolved_conversations || 0) +
-      ")";
-
-    const rtoAvoided = Number(ue.potential_rto_cost_avoided_inr || 0);
-    el("ue-rto-avoided").textContent = "₹" + rtoAvoided.toFixed(2);
-    el("ue-rto-avoided-sub").textContent =
-      ue.potential_rto_cost_avoided_note ||
-      "unverified: counts write-backs, not confirmed deliveries (₹175 midpoint)";
-
-    const funnel = data.funnel || data.metrics || {};
-    const funnelStrip = el("analytics-funnel-strip");
-    clearChildren(funnelStrip);
-    const totalShipments = Number(funnel.total_shipments || 0);
-    const contacted = Number(funnel.contacted || 0);
-    const funnelSteps = [
-      { label: "Shipments", value: totalShipments, sub: "non-eval tenant" },
-      {
-        label: "Contacted",
-        value: contacted,
-        sub: String(contacted) + " / " + String(totalShipments) + " shipments",
-      },
-      {
-        label: "Replied",
-        value: Number(funnel.replied || 0),
-        sub: String(funnel.replied || 0) + " / " + String(contacted) + " contacted",
-      },
-      {
-        label: "Resolved",
-        value: Number(funnel.resolved || 0),
-        sub: "rescued + rto + opt-out",
-      },
-      {
-        label: "Rescued",
-        value: Number(funnel.rescued || 0),
-        sub: Number(funnel.rescued_pct || 0).toFixed(1) + "% of contacted",
-      },
-      { label: "RTO Confirmed", value: Number(funnel.rto_confirmed || 0), sub: "writes" },
-      { label: "Opted Out", value: Number(funnel.opted_out || 0), sub: "STOP" },
-      { label: "Escalated Ops", value: Number(funnel.escalated_ops || 0), sub: "handoff" },
+    const outcomes = el("outcomes");
+    outcomes.replaceChildren();
+    const split = [
+      ["Rescued", f.rescued], ["Escalated to Ops", f.escalated_ops], ["RTO Confirmed", f.rto_confirmed],
+      ["Opted Out", f.opted_out], ["Closed (Abusive)", f.closed_abusive]
     ];
-    funnelSteps.forEach((step) => {
-      const card = document.createElement("div");
-      card.className = "rounded-md border border-slate-200 bg-slate-50 p-2.5";
-      const lbl = document.createElement("div");
-      lbl.className = "text-[11px] uppercase tracking-wide text-slate-500 font-medium";
-      lbl.textContent = step.label;
-      const val = document.createElement("div");
-      val.className = "text-lg font-bold text-slate-900 mt-0.5";
-      val.textContent = String(step.value);
-      const sub = document.createElement("div");
-      sub.className = "text-[10px] text-slate-500 mt-0.5";
-      sub.textContent = step.sub;
-      card.appendChild(lbl);
-      card.appendChild(val);
-      card.appendChild(sub);
-      funnelStrip.appendChild(card);
-    });
-    const funnelNote = el("funnel-summary-note");
-    if (funnelNote) {
-      funnelNote.textContent =
-        "Median resolve: " + formatDuration(funnel.median_time_to_resolve_seconds);
+    // Escalation can occur without a reply. Use all shipments as the denominator.
+    const remaining = f.total_shipments - split.reduce((sum, [, value]) => sum + value, 0);
+    if (remaining >= 0) split.push(["Other / pending", remaining]);
+    for (const [name, value] of split) {
+      const row = append(outcomes, "div", name);
+      append(row, "strong", number(value));
+      if (f.total_shipments > 0 && Number.isFinite(value)) {
+        const bar = append(row, "progress");
+        bar.max = f.total_shipments;
+        bar.value = value;
+        bar.setAttribute("aria-label", name + " of total NDRs");
+      }
     }
+    breakdown("analytics-reason-body", data.by_reason,
+      ["reason_code", "total", "contacted", "rescued", "rescued_pct", "rto_confirmed", "escalated_ops"]);
+    breakdown("analytics-lang-body", data.by_language,
+      ["language", "total", "rescued", "rescued_pct", "human_takeover"]);
+    const dl = el("economics");
+    dl.replaceChildren();
+    const savings = u.potential_rto_cost_avoided_inr ?? u.estimated_rto_savings_inr;
+    for (const [name, value] of [
+      ["LLM calls", number(u.total_llm_calls)], ["Failures", number(u.llm_failures)],
+      ["Prompt tokens", number(u.total_prompt_tokens)], ["Completion tokens", number(u.total_completion_tokens)],
+      ["Total tokens", number(u.total_tokens)], ["Total model cost at list price", money(u.total_cost_inr)],
+      ["Free tier billed", money(u.free_tier_billed_inr)], ["Deterministic resolutions", pct(u.deterministic_resolution_pct)],
+      ["Potential RTO savings", money(savings) + " · ₹175 midpoint estimate based on write-backs. Deliveries unverified."]
+    ]) {
+      append(dl, "dt", name);
+      append(dl, "dd", value);
+    }
+  }
 
-    const reasonBody = el("analytics-reason-body");
-    clearChildren(reasonBody);
-    const byReason = Array.isArray(data.by_reason) ? data.by_reason : [];
-    if (byReason.length === 0) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 7;
-      td.className = "px-3 py-4 text-center text-slate-400";
-      td.textContent = "No shipment records ingested yet.";
-      tr.appendChild(td);
-      reasonBody.appendChild(tr);
-    } else {
-      byReason.forEach((row) => {
-        const tr = document.createElement("tr");
-        [
-          row.reason_code,
-          row.total,
-          row.contacted,
-          row.rescued,
-          Number(row.rescued_pct || 0).toFixed(1) + "%",
-          row.rto_confirmed,
-          row.escalated_ops,
-        ].forEach((val, idx) => {
-          const td = document.createElement("td");
-          td.className =
-            "px-3 py-2 " + (idx === 0 ? "font-medium text-slate-800" : "text-slate-700");
-          td.textContent = String(val ?? 0);
-          tr.appendChild(td);
-        });
-        reasonBody.appendChild(tr);
-      });
-    }
-
-    const langBody = el("analytics-lang-body");
-    clearChildren(langBody);
-    const byLang = Array.isArray(data.by_language) ? data.by_language : [];
-    if (byLang.length === 0) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 5;
-      td.className = "px-3 py-4 text-center text-slate-400";
-      td.textContent = "No conversations recorded yet.";
-      tr.appendChild(td);
-      langBody.appendChild(tr);
-    } else {
-      byLang.forEach((row) => {
-        const tr = document.createElement("tr");
-        [
-          row.language,
-          row.total,
-          row.rescued,
-          Number(row.rescued_pct || 0).toFixed(1) + "%",
-          row.human_takeover,
-        ].forEach((val, idx) => {
-          const td = document.createElement("td");
-          td.className =
-            "px-3 py-2 " + (idx === 0 ? "font-medium text-slate-800" : "text-slate-700");
-          td.textContent = String(val ?? 0);
-          tr.appendChild(td);
-        });
-        langBody.appendChild(tr);
-      });
-    }
+  function flag(value, yes = "Enabled", no = "Disabled") {
+    return value === true ? yes : value === false ? no : "—";
   }
 
   async function loadSystemHealth() {
     const h = await apiFetch("/api/ops/system-health");
-    el("health-db-backend").textContent = h.database ? h.database.backend : "unknown";
-    const dbOk = Boolean(h.database && h.database.connected);
-    el("health-db-connected").textContent = dbOk ? "Connected (OK)" : "Disconnected";
-    el("health-db-connected").className =
-      "font-semibold " + (dbOk ? "text-emerald-700" : "text-rose-700");
-
-    el("health-tms-url").textContent = h.tms ? h.tms.base_url : "—";
-    el("health-tms-key").textContent =
-      h.tms && h.tms.api_key_configured ? "Configured" : "Not configured";
-    el("health-poller").textContent = h.poller_enabled ? "Enabled" : "Disabled";
-
-    el("health-llm-model").textContent = h.llm ? h.llm.model : "—";
-    el("health-llm-key").textContent =
-      h.llm && h.llm.api_key_configured ? "Configured" : "Fallback templates only";
-    el("health-eval-hooks").textContent = h.eval_hooks_enabled ? "Enabled" : "Disabled";
-
-    const webhookFull = window.location.origin + (h.webhook_path || "/api/webhooks/ndr");
-    el("health-webhook-url").textContent = webhookFull;
-    el("health-docs-link").href = h.openapi_docs_path || "/docs";
+    for (const [id, value] of [["health-tms-key", h.tms.api_key_configured], ["health-llm-key", h.llm.api_key_configured]]) {
+      put(id, flag(value, "Configured", "Not configured"));
+      el(id).classList.toggle("good", value === true);
+    }
+    put("health-db-connected", flag(h.database.connected, "Connected", "Disconnected"));
+    el("health-db-connected").classList.toggle("good", h.database.connected === true);
+    put("health-db-backend", h.database.backend);
+    let host;
+    try { host = new URL(h.tms.base_url).host; } catch { host = "—"; }
+    put("health-tms-url", host);
+    put("health-poller", flag(h.poller_enabled));
+    put("health-llm-model", h.llm.model);
+    put("health-eval-hooks", flag(h.eval_hooks_enabled));
+    put("health-webhook-url", h.webhook_path);
+    el("copy-webhook-btn").disabled = !h.webhook_path;
+    if (h.openapi_docs_path === "/docs") el("health-docs-link").href = h.openapi_docs_path;
   }
 
   async function refreshActiveView() {
     try {
-      const jobs = [loadMetrics()];
+      const jobs = [];
       if (activeNav === "queue") {
-        jobs.push(loadQueue());
+        jobs.push(loadMetrics(), loadQueue());
         if (selectedConversationId) {
           jobs.push(loadConversationDetail(selectedConversationId));
         }
@@ -739,7 +483,7 @@
         "Background sync running (run " +
         String(st.run_id || "").slice(0, 8) +
         ", max_pages=" +
-        (st.max_pages || 2) +
+        (st.max_pages ?? "—") +
         ")...";
       return;
     }
@@ -748,15 +492,15 @@
       const r = st.reminders || {};
       el("sync-status").textContent =
         "Sync complete: fetched " +
-        (p.fetched ?? 0) +
+        (p.fetched ?? "—") +
         ", ingested " +
-        (p.ingested ?? 0) +
+        (p.ingested ?? "—") +
         ", started " +
-        (p.conversations_started ?? 0) +
+        (p.conversations_started ?? "—") +
         ", reminded " +
-        (r.reminded ?? 0) +
+        (r.reminded ?? "—") +
         ", escalated " +
-        (r.escalated ?? 0);
+        (r.escalated ?? "—");
       return;
     }
     if (st.status === "failed") {
@@ -801,6 +545,7 @@
     btn.addEventListener("click", () => {
       activeBucket = btn.getAttribute("data-bucket");
       document.querySelectorAll("[data-bucket]").forEach((b) => {
+        b.setAttribute("aria-pressed", String(b.dataset.bucket === activeBucket));
         b.classList.toggle("active", b.getAttribute("data-bucket") === activeBucket);
       });
       resetQueue();
@@ -813,6 +558,7 @@
     clearError();
     el("sync-status").textContent = "Starting bounded background sync...";
     try {
+      el("sync-ndrs-btn").disabled = true;
       const started = await apiFetch("/api/ops/poll", { method: "POST" });
       renderPollStatus(started);
       startPollWatcher();
@@ -821,81 +567,57 @@
         el("sync-status").textContent = "A sync job is already running; tracking progress...";
         startPollWatcher();
       } else {
+        stopPollWatcher();
         showError(err.message);
         el("sync-status").textContent = "";
       }
     }
   });
 
-  el("takeover-btn").addEventListener("click", async () => {
+  async function caseAction(action, payload) {
     if (!currentDetail) return;
-    try {
-      await apiFetch(
-        "/api/ops/conversations/" +
-          encodeURIComponent(currentDetail.conversation.id) +
-          "/takeover",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ enabled: !currentDetail.conversation.human_takeover }),
-        }
-      );
-      await refreshActiveView();
-    } catch (err) {
-      showError(err.message);
-    }
-  });
-
-  el("reminder-btn").addEventListener("click", async () => {
-    if (!currentDetail) return;
-    try {
-      await apiFetch(
-        "/api/ops/conversations/" +
-          encodeURIComponent(currentDetail.conversation.id) +
-          "/reminder",
-        { method: "POST" }
-      );
-      await refreshActiveView();
-    } catch (err) {
-      showError(err.message);
-    }
-  });
-
-  el("ops-reply-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    if (!currentDetail) return;
+    const id = currentDetail.conversation.id;
+    if (pendingActions.has(id)) return;
+    pendingActions.add(id);
     const input = el("ops-reply-input");
-    const text = input.value.trim();
-    if (!text) return;
-    try {
-      await apiFetch(
-        "/api/ops/conversations/" +
-          encodeURIComponent(currentDetail.conversation.id) +
-          "/reply",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: text }),
-        }
-      );
-      input.value = "";
-      await refreshActiveView();
-    } catch (err) {
-      showError(err.message);
+    for (const control of ["takeover-btn", "reminder-btn", "ops-reply-submit", "ops-reply-input"]) {
+      el(control).disabled = true;
     }
+    ++detailRequest;
+    let failure;
+    try {
+      await apiFetch("/api/ops/conversations/" + encodeURIComponent(id) + "/" + action, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (action === "reply" && selectedConversationId === id) input.value = "";
+    } catch (err) {
+      failure = err;
+    }
+    pendingActions.delete(id);
+    await refreshActiveView();
+    if (failure && id === selectedConversationId) showError(failure.message);
+  }
+
+  el("takeover-btn").addEventListener("click", () => {
+    if (currentDetail) caseAction("takeover", { enabled: !currentDetail.conversation.human_takeover });
+  });
+  el("reminder-btn").addEventListener("click", () => caseAction("reminder"));
+  el("ops-reply-form").addEventListener("submit", event => {
+    event.preventDefault();
+    const text = el("ops-reply-input").value.trim();
+    if (text && !el("ops-reply-submit").disabled) caseAction("reply", { text });
   });
 
   el("copy-webhook-btn").addEventListener("click", async () => {
-    const val = el("health-webhook-url").textContent;
-    if (navigator.clipboard && val) {
-      try {
-        await navigator.clipboard.writeText(val);
-        el("copy-webhook-msg").textContent = "Copied!";
-        setTimeout(() => {
-          el("copy-webhook-msg").textContent = "";
-        }, 2000);
-      } catch (_err) {}
+    try {
+      await navigator.clipboard.writeText(window.location.origin + el("health-webhook-url").textContent);
+      put("copy-webhook-msg", "Copied");
+    } catch {
+      put("copy-webhook-msg", "Copy unavailable");
     }
+    setTimeout(() => put("copy-webhook-msg", ""), 2500);
   });
 
   ["filter-reason", "filter-language", "filter-brand"].forEach((id) => {
