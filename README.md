@@ -1,190 +1,122 @@
 # Dellivery NDR Rescue
 
-Automated, multilingual Cash-on-Delivery (COD) Non-Delivery Report (NDR) recovery agent and Operations Console built with **Python + FastAPI**, **SQLAlchemy + PostgreSQL/SQLite**, and **Gemini free-text classification fallback**.
+When a cash-on-delivery shipment fails, the customer can choose another delivery slot, correct an address, switch to online payment or confirm a return. The agent asks for confirmation and checks the transport management system (TMS) before reporting success. An operator can take over when automation cannot safely finish.
 
-> **Data Usage & Privacy Notice:** Only sample and synthetic TMS sandbox data is used in this repository and deployment. No real customer data is processed, because free-tier Gemini API data can be used by Google to improve its products, and local PII redaction/fail-closed guards (`app/pii.py`) prevent phone numbers and street addresses from leaving for Gemini or audit timelines.
+[Ops Console](https://indiaaiopen.onrender.com/) · [WhatsApp-style customer chat](https://indiaaiopen.onrender.com/chat) · [Health check](https://indiaaiopen.onrender.com/health) · [Interactive API docs](https://indiaaiopen.onrender.com/docs)
 
----
+## Review the live pilot
 
-## Live Deployment Links
+Use sandbox data only. Allow time for a cold start. The console uses HTTP Basic Auth. Obtain credentials privately from the submitter.
 
-- **Live Base URL:** `https://indiaaiopen.onrender.com` (Render free Docker web service + Neon Postgres + `gemini-3.1-flash-lite`)
-- **Ops Console (`/`):** `https://indiaaiopen.onrender.com/` *(protected by HTTP Basic Auth; credentials provided in the submission notes — use standard browser Basic Auth prompt, never embed credentials in URLs)*
-- **Customer Web Chat Simulator (`/chat`):** `https://indiaaiopen.onrender.com/chat`
-- **Health Check (`/health`):** `https://indiaaiopen.onrender.com/health`
+1. Open **NDR Queue → All**. The default Action Required bucket excludes completed cases. Search by the shipment's air waybill (AWB).
+2. Select a row. Compare **Conversation**, **Timeline** and **Write-Back Audit**. The audit shows the intent, idempotency key, status, HTTP response code and attempt count.
+3. Choose **Open in /chat** to see the customer's side. On an active chat, Human Takeover pauses automation and enables manual replies. Use **Analytics → AI Usage & Cost Details** to see web-chat token usage and estimated costs.
 
----
+| Sandbox AWB | What to inspect |
+| --- | --- |
+| `DLV0A67100856` | English reschedule for the next morning, with confirmation |
+| `DLV0A67100860` | Hinglish address correction, five-digit rejection and successful six-digit serviceability check |
+| `DLV0A67100853` | Hindi payment switch to `PREPAID`. The customer may still owe payment. |
+| `DLV0A67100857` | Tamil cancellation and confirmed return to origin (RTO) |
+| `DLV0A67100893` | STOP acknowledgement, disabled composer and suppressed follow-up |
+| `DLV0A67100858` | Hindi free-text question, `llm_used` event and clarification without a write |
 
-## Milestone Checklist (M1–M6)
+The public form can return **409** when the sandbox reuses an opted-out phone. The six examples above used distinct open sandbox shipments through authenticated `POST /api/chat/start` with an AWB. Use the existing threads to review them without overriding consent. Public starts without an AWB are rate-limited. Treat conversation links as private.
 
-| Milestone | Scope | Key Modules & Routes |
-|---|---|---|
-| **M1 — Discovery & Scope** | Problem baseline, pilot targets, risk register, STOP/refusal/abuse policy | [`docs/discovery.md`](docs/discovery.md) |
-| **M2 — Resilient TMS Client & Ledger** | 30 rpm per-key priority rate limiter (`HIGH` writes/AWB/pincode over `LOW` polling), `429` `Retry-After`, `5xx`/timeout backoff, full pagination, restart-persistent `writeback_ledger` with UUID `Idempotency-Key`, IST validator | [`app/tms_client.py`](app/tms_client.py), [`app/ledger.py`](app/ledger.py), [`app/validators.py`](app/validators.py), [`app/db.py`](app/db.py), [`scripts/probe_tms.py`](scripts/probe_tms.py) |
-| **M3/M4 — Multilingual Agent & Eval Hooks** | Hybrid deterministic + Gemini (`LLM_MODEL`) agent across `en`, `hinglish`, `hi`, `ta`; confirmation-before-write; `STOP` opt-out; no-promise guardrail; env-gated `/api/eval/*` | [`app/agent.py`](app/agent.py), [`app/llm_client.py`](app/llm_client.py), [`app/main.py`](app/main.py) |
-| **M5 — Ops Console, Customer Chat & Poller** | Basic-auth Ops Console (`/` + `/api/ops/*` including SQL-aggregated `GET /api/ops/analytics` & `GET /api/ops/system-health`), UUID-gated public Customer Chat (`/chat` + `/api/chat/*`), token-authenticated TMS webhook (`/api/webhooks/ndr`), capped `poll_open_ndrs` + reminder sweep | [`app/ops_routes.py`](app/ops_routes.py), [`app/poller.py`](app/poller.py), [`app/static/index.html`](app/static/index.html), [`app/static/chat.html`](app/static/chat.html) |
-| **M6 & G1 — Security, Cost Telemetry & Eval Harness** | Local address/pincode parser + fail-closed `is_safe_for_llm`, PII masking in DB/timelines/UI (`textContent`), real Gemini `usageMetadata` token/INR list-price persistence (`LlmUsageEvent`) & failure counter (`LlmFailureEvent`), reproducible 300+45 eval harness, single-worker Docker + Neon packaging | [`app/pii.py`](app/pii.py), [`app/models.py`](app/models.py), [`app/state_store.py`](app/state_store.py), [`Dockerfile`](Dockerfile), [`scripts/smoke_live.py`](scripts/smoke_live.py), [`scripts/eval_harness.py`](scripts/eval_harness.py) |
+## Verification
 
----
+| Check | Observed result |
+| --- | --- |
+| Python tests | **276 passed**, one existing Starlette TestClient deprecation warning. `pip check` found no broken requirements. |
+| Official sample | 300/300 actions and required fields |
+| Handwritten held-out set | 45/45 actions and required fields |
+| Unseen adversarial regression set | 28/28 actions and required fields |
+| Live smoke | **13/13 passed** on backend `a79fcb5` with Render, Neon PostgreSQL at `0002`, the official TMS sandbox and Gemini |
+| Ops UI | `b9dec7a` passed local desktop and mobile Chrome checks. All six cases and four main views were checked on Render. |
 
-## Quickstart (Local Development)
+The [offline harness](scripts/eval_harness.py) scored **373/373** on both action accuracy and action-plus-field accuracy. Its assertions detected **0 PII leaks, 0 unauthorized promises and 0 false rescues**. Execution was 100% deterministic with zero Gemini requests and ₹0.00 model cost. These results describe the fixtures. They do not measure live model accuracy or courier delivery rates.
 
-Requires **Python 3.11+** (`asyncio.timeout` is used in `app/llm_client.py`).
+The [live verifier](scripts/smoke_live.py) checked health, chat, both auth outcomes, five TMS writes, duplicate confirmation, refusal of unauthorized promises, Gemini telemetry, pagination and analytics. A separate read after one Render restart recovered the same Hindi conversation and timeline event with 185 prompt tokens, 54 completion tokens and ₹0.01081625 list-price cost. The prepaid check verified the payment-link workflow described in [Architecture](ARCHITECTURE.md).
 
-1. Create and activate a virtual environment:
-   ```bash
-   python -m venv .venv
-   # Windows PowerShell:
-   .venv\Scripts\Activate.ps1
-   # macOS/Linux:
-   source .venv/bin/activate
-   ```
+## Requirement traceability
 
-2. Install pinned dependencies:
-   ```bash
-   pip install -r requirements.txt
-   ```
+Paths below are relative to the [live service](https://indiaaiopen.onrender.com/) unless marked TMS.
 
-3. Copy `.env.example` to `.env` and fill local values (never commit `.env`):
-   ```bash
-   cp .env.example .env
-   ```
+| Requirement | Implementation | Entry point or evidence |
+| --- | --- | --- |
+| M1 · Discovery | [Users, baseline, scope, risks and pilot measures](docs/discovery.md) | Discovery note and `GET /api/ops/metrics` |
+| M2 · TMS integration | [Client](app/tms_client.py), [staged poller](app/poller.py), [ledger](app/ledger.py) | `POST /api/ops/poll`, `GET /api/ops/poll/status`, `POST /api/webhooks/ndr` |
+| M3 · Stateful outreach | [State store](app/state_store.py), [agent](app/agent.py), [templates](app/reply_templates.py) | `POST /api/chat/start`, `GET /api/chat/{id}`, `POST /api/chat/{id}/messages` |
+| M4 · Decisions and confirmed outcomes | [Agent](app/agent.py), [contracts](app/tms_contracts.py), [write-back](app/writeback_service.py), [eval routes](app/main.py) | Both eval POSTs below and five TMS operations in [Architecture](ARCHITECTURE.md) |
+| M5 · Ops and handoff | [Ops API](app/ops_routes.py), [console](app/static/index.html), [ownership](app/conversation_policy.py) | `GET /`, `GET /api/ops/conversations` and `/{id}` detail. POST `/takeover`, `/reply` or `/reminder` under the detail path. |
+| M6 · Privacy and safety | [Privacy](app/privacy_policy.py), [access](app/access_policy.py), [local parsing](app/pii.py), [validators](app/validators.py) | Chat and eval turns, STOP suppression, restricted Ops detail and `GET /api/ops/system-health` |
+| G1 · Evaluation and economics | [Harness](scripts/eval_harness.py), [Gemini client](app/llm_client.py), [usage records](app/models.py), [SQL analytics](app/state_store.py) | Offline commands below and `GET /api/ops/analytics` |
+| Bonus · Pincode serviceability | [Local validation](app/validators.py), [TMS lookup](app/tms_client.py) | Chat or eval address turn → TMS `GET /v1/pincodes/{pincode}` |
+| Bonus · Native Hindi and Tamil | [Language handling](app/agent.py), [templates](app/reply_templates.py) | `/chat` with `hi` or `ta` and both eval routes |
 
-4. Run the offline test suite and dependency check:
-   ```bash
-   pytest -v
-   pip check
-   ```
+## Local quickstart
 
-5. Start the server (strictly `--workers 1` so in-process TMS rate limits and write locks stay unified):
-   ```bash
-   uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1
-   ```
+Use Python 3.11+ and a fresh local SQLite database. Check that the shell has no production `DATABASE_URL` before running Alembic.
 
----
-
-## Environment Variables
-
-Defined in [`app/config.py`](app/config.py) and [`.env.example`](.env.example):
-
-| Variable | Default | Description |
-|---|---|---|
-| `TMS_BASE_URL` | `https://d2fx6o52qv8n2b.cloudfront.net` | Base URL for Dellivery TMS API |
-| `TMS_API_KEY` | `""` | Default tenant API key for Ops polling, webhooks, and public web chat |
-| `LLM_API_KEY` | `""` | Gemini API key (sent via `x-goog-api-key` header; if empty, deterministic templates run) |
-| `LLM_MODEL` | `gemini-2.5-flash` | Configurable Gemini model name |
-| `DATABASE_URL` | `sqlite:///./ndr_rescue.db` | SQLite locally or Neon Postgres (`postgres://...` / `postgresql://...` auto-normalized to `postgresql+psycopg://...`) |
-| `ENABLE_EVAL_HOOKS` | `false` | Enables `/api/eval/conversations` and `/api/eval/conversations/{id}/messages` when `true` |
-| `APP_TIMEZONE` | `Asia/Kolkata` | Business timezone for IST date validation |
-| `ENABLE_POLLER` | `false` | Enables background `poll_open_ndrs` + reminder sweep loop in FastAPI lifespan |
-| `POLL_INTERVAL_SECONDS` | `120` | Poller sleep interval; set `POLL_INTERVAL_SECONDS=900` on Render free tier + Neon |
-| `REMINDER_AFTER_MINUTES` | `30` | Minutes after last unanswered agent message before sending 1 reminder |
-| `ESCALATE_AFTER_MINUTES` | `60` | Minutes after reminder (or post-reply unanswered agent message) before escalating to `escalated_ops` |
-| `MAX_NEW_CONVERSATIONS_PER_POLL` | `5` | Maximum newly started `web_chat` outreach conversations per poll cycle |
-| `OPS_USERNAME` | `ops` | HTTP Basic Auth username for `/` and `/api/ops/*` |
-| `OPS_PASSWORD` | `""` | HTTP Basic Auth password (must be set; empty password refuses all Ops access with `401`; value provided in the submission notes) |
-| `WEBHOOK_SECRET` | `""` | Shared secret token required in URL on `POST /api/webhooks/ndr?token=...` or `/api/webhooks/ndr/{token}` |
-| `LLM_INPUT_COST_PER_1M_USD` | `None` (required when `LLM_API_KEY` set) | Input USD per 1M tokens — **no model defaults**; fails loudly if unset when `LLM_API_KEY` is set |
-| `LLM_OUTPUT_COST_PER_1M_USD` | `None` (required when `LLM_API_KEY` set) | Output USD per 1M tokens (applied to `candidatesTokenCount + thoughtsTokenCount`) — **no model defaults**; fails loudly if unset when `LLM_API_KEY` is set |
-| `USD_TO_INR` | `None` (required when `LLM_API_KEY` set) | INR per 1 USD exchange rate — **no defaults**; fails loudly if unset when `LLM_API_KEY` is set |
-
-#### Gemini Pricing Configuration (Checked 2026-12-22)
-
-Official pricing reference: <https://ai.google.dev/gemini-api/docs/pricing> (checked **2026-12-22**).
-
-Pricing variables intentionally have **no defaults** tied to a model and `load_settings()` / `GeminiLLMClient` fail loudly if `LLM_API_KEY` is set without all three pricing env vars:
-- **`gemini-3.1-flash-lite`** *(model active on live Render deployment)*:
-  - `LLM_INPUT_COST_PER_1M_USD=0.25` ($0.25 / 1M input tokens)
-  - `LLM_OUTPUT_COST_PER_1M_USD=1.50` ($1.50 / 1M output tokens, including thinking/reasoning tokens)
-  - `USD_TO_INR=85.0` *(example INR/USD conversion rate)*
-- **`gemini-2.5-flash`** *(`.env.example` starter `LLM_MODEL`)*:
-  - `LLM_INPUT_COST_PER_1M_USD=0.30`
-  - `LLM_OUTPUT_COST_PER_1M_USD=2.50`
-
-*(Note: Google AI Studio's free tier bills ₹0.00 under rate limits; the Analytics UI shows both **LLM list-price cost (₹)** and **Free tier billed (₹0.00)** side by side.)*
-
----
-
-## Docker & Render + Neon Deployment
-
-Build and run locally with Docker (`python:3.11-slim`, non-root `appuser`, single worker):
-
-```bash
-docker build -t dellivery-ndr-rescue .
-docker run --rm -p 7860:7860 \
-  -e DATABASE_URL="postgresql://..." \
-  -e TMS_API_KEY="..." \
-  -e LLM_API_KEY="..." \
-  -e OPS_USERNAME="ops" \
-  -e OPS_PASSWORD="<set-secret>" \
-  -e WEBHOOK_SECRET="<set-secret>" \
-  -e ENABLE_EVAL_HOOKS="true" \
-  -e POLL_INTERVAL_SECONDS="900" \
-  dellivery-ndr-rescue
+```sh
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+cp .env.example .env
 ```
 
-Recommended Render free web service (Docker) + Neon Postgres settings:
-- **Database:** Provision a Neon PostgreSQL database and pass its connection string as `DATABASE_URL` (`postgres://` and `postgresql://` are normalized automatically to `postgresql+psycopg://` with `pool_pre_ping=True`).
-- **Health Check Path:** `/health` (does not query the database; returns `{"status": "ok", "eval_hooks_enabled": ...}`).
-- **Poller Cadence:** Set `POLL_INTERVAL_SECONDS=900` when `ENABLE_POLLER=true` to stay within TMS `30 rpm` and free-tier quotas.
+In PowerShell use `.\.venv\Scripts\Activate.ps1` and `Copy-Item .env.example .env`. Set a private `OPS_PASSWORD` and a sandbox `TMS_API_KEY` in the ignored local file for the full demo. Keep Gemini unset for offline tests.
 
----
-
-## API Contracts & UI Usage
-
-### Evaluation Hooks (`/api/eval/*`)
-No Ops Basic Auth required; gated solely by `ENABLE_EVAL_HOOKS=true` (returns `404` when `false`):
-- `POST /api/eval/conversations` with `{"awb": "...", "tms_api_key": "..."}` → fetches only `GET /v1/ndr?awb=...`, creates an `eval`-channel conversation, returns `{"conversation_id": "<uuid>", "messages": [{"text": "..."}]}` (returns `messages: []` if phone opted out).
-- `POST /api/eval/conversations/{conversation_id}/messages` with `{"text": "..."}` → runs `handle_customer_message`, returns `{"messages": [{"text": "..."}]}`. Isolated strictly to `channel == "eval"` (`404` for `web_chat` UUIDs).
-
-### Ops Console (`/`) & Endpoints (`/api/ops/*`)
-Protected by HTTP Basic Auth (`OPS_USERNAME` + `OPS_PASSWORD`, provided in the submission notes; never pass credentials inside URLs such as `https://user:pass@...` because browsers block `fetch()` calls on credentialed origins):
-- View live metrics (`GET /api/ops/metrics`), filter conversations (`GET /api/ops/conversations`), inspect masked shipment details + thread + timeline (`GET /api/ops/conversations/{id}`), toggle Human Takeover on active or `escalated_ops` conversations (`POST .../takeover`), send manual `human_ops` replies (`POST .../reply`), trigger manual reminders (`POST .../reminder`), and sync open NDRs on demand (`POST /api/ops/poll`).
-
-### Customer Web Chat (`/chat`) & Webhook (`/api/webhooks/ndr`)
-- `GET /chat` opens the WhatsApp-style simulator (no Basic Auth required). Public `POST /api/chat/start` without `awb` creates a rate-limited sandbox demo NDR; starting by specific `awb` requires Ops Basic Auth. `GET/POST /api/chat/{uuid}` accept `web_chat` UUIDs only (`404` otherwise).
-- `POST /api/webhooks/ndr?token=<WEBHOOK_SECRET>` (or `/api/webhooks/ndr/<WEBHOOK_SECRET>`) reads only `awb` from the payload and re-fetches authoritative NDR data from TMS via `GET /v1/ndr?awb=...`.
-
----
-
-## Live Verification (`scripts/smoke_live.py`)
-
-Set `OPS_USERNAME` and `OPS_PASSWORD` in your shell environment (never pass the password as a CLI flag to avoid shell-history exposure), then run:
-
-```bash
-export OPS_USERNAME=ops
-export OPS_PASSWORD="<ops-password-from-submission-notes>"
-python -m scripts.smoke_live --base-url https://<your-render-service>.onrender.com
+```sh
+python -m alembic upgrade head
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-Exercises `/health`, `/chat`, `/` auth gate, English reattempt + duplicate `"yes"` idempotency, Hinglish invalid-then-valid address update, free-text Hindi Gemini classification (`llm_used` timeline marker verification), and `STOP` opt-out suppression.
+Visit [local health](http://127.0.0.1:8000/health) or [local Ops](http://127.0.0.1:8000/). See [all settings](.env.example) and [dependencies and licences](THIRD_PARTY_NOTICES.md).
 
----
+| Settings | Behavior |
+| --- | --- |
+| `DATABASE_URL`, `APP_TIMEZONE` | Local `sqlite:///./ndr_rescue.db` or PostgreSQL. Delivery rules use Asia/Kolkata. |
+| `TMS_BASE_URL`, `TMS_API_KEY` | Sandbox host and default tenant for Ops, chat, webhook and polling |
+| `OPS_USERNAME`, `OPS_PASSWORD` | Username defaults to `ops`. A missing password denies access. |
+| `ENABLE_EVAL_HOOKS`, `CREDENTIAL_ENCRYPTION_KEY`, `EVAL_CREDENTIAL_TTL_MINUTES` | Hooks default off and are enabled on Render. Production requires a stable Fernet key. Default inactivity limit is 60 minutes. |
+| `WEBHOOK_SECRET` | Set this to enforce the `X-Webhook-Secret` header. An empty setting disables the secret check. |
+| `ENABLE_POLLER`, `POLL_INTERVAL_SECONDS`, `OUTREACH_BATCH_SIZE` | Poller off locally and on the reviewed deployment. Defaults are 120 seconds and 25 new conversations per cycle. |
+| `OPS_POLL_DEFAULT_MAX_PAGES`, `REMINDER_AFTER_MINUTES`, `ESCALATE_AFTER_MINUTES` | Manual sync defaults to two pages, capped at five. Reminder and escalation intervals default to 30 and 60 minutes. |
+| `LLM_API_KEY`, `LLM_MODEL` | Optional Gemini classification. Explicitly set `gemini-3.1-flash-lite` to match the deployment. |
+| `LLM_INPUT_COST_PER_1M_USD`, `LLM_OUTPUT_COST_PER_1M_USD`, `USD_TO_INR` | Required with a model key. The pilot used 0.25, 1.50 and 85.0 respectively for list-price estimates. |
 
-## Reproducible Evaluation Harness (`scripts/eval_harness.py`)
+## Evaluation API
 
-Runs offline (`LLM` disabled, mocked TMS) across the full 300-conversation sample dataset and the 45-conversation held-out fixture ([`tests/fixtures/heldout.jsonl`](tests/fixtures/heldout.jsonl)) side by side, comparing both **Action Accuracy** and **Action + Field Accuracy** (date offset, slot, street line1, landmark, pincode, rejected malformed pincode), or runs a seeded stratified live Gemini sample with `--use-live-llm --limit N`:
+Send JSON over HTTPS with `ENABLE_EVAL_HOOKS=true`. Both routes use the evaluator's sandbox tenant independently of Ops Basic Auth. Values in angle brackets are placeholders.
 
-```bash
-# Offline 300-row dataset + 45-row held-out comparison
+| POST path | Request body | Successful response shape |
+| --- | --- | --- |
+| `/api/eval/conversations` | `{"awb":"<awb>","tms_api_key":"<tenant-key>"}` | `{"conversation_id":"<uuid>","messages":[{"text":"<opener>"}]}` |
+| `/api/eval/conversations/{conversation_id}/messages` | `{"text":"<customer reply>"}` | `{"messages":[{"text":"<agent reply>"}]}` |
+
+Start looks up `GET /v1/ndr?awb=...`. An already opted-out phone receives an empty message list and an existing eval ID if available, otherwise an empty ID. STOP receives one acknowledgement and subsequent turns are suppressed. An empty `messages` list alone proves no write outcome.
+
+Disabled hooks, unknown AWBs and missing or wrong-channel conversation IDs return 404. An expired evaluator credential returns 410 and requires a fresh start. Tenant conflicts return 409, invalid requests can return 422, and a failed start lookup can return 502.
+
+## Reproduce the checks
+
+Extract `sample_conversations.jsonl` from the supplied challenge pack. The first harness command includes the held-out fixture by default.
+
+```sh
+python -m pytest -q
+python -m pip check
 python -m scripts.eval_harness --dataset path/to/sample_conversations.jsonl
-
-# Seeded stratified live Gemini sample (requires LLM_API_KEY + pricing env vars)
-python -m scripts.eval_harness --dataset path/to/sample_conversations.jsonl --use-live-llm --limit 20 --seed 42
+python -m scripts.eval_harness --dataset tests/fixtures/unseen_regressions.jsonl --no-heldout
 ```
 
-### Ops Metrics & Analytics Data Scope (`web_chat_only`)
-- `GET /api/ops/metrics`, `GET /api/ops/analytics`, and the Ops Queue exclude `channel == "eval"` conversations everywhere so `/api/eval/*` benchmark runs never pollute operational KPIs, unit economics, or `potential_rto_cost_avoided_inr`.
-- `deterministic_resolution_pct` = `(resolved web_chat conversations with zero LlmUsageEvent rows) / (resolved web_chat conversations) * 100`.
-- `cost_per_rescued_inr` reports **LLM list-price cost only** (excludes hosting and messaging; the `₹10` target is all-in), while **Free tier billed** is `₹0.00`.
-- `potential_rto_cost_avoided_inr` (`rescued * 175.0`, non-eval `web_chat` only) is explicitly labeled **unverified: counts write-backs, not confirmed deliveries**.
+The following live check creates sandbox data. Supply `OPS_USERNAME`, `OPS_PASSWORD` and the matching `DATABASE_URL` through a secure process environment. After a restart, replace `SCENARIO_3_AWB` with the Gemini AWB from that run for the read-only check.
 
----
+```sh
+python -m scripts.smoke_live --base-url https://indiaaiopen.onrender.com --timeout 90
+python -m scripts.smoke_live --base-url https://indiaaiopen.onrender.com --verify-awb SCENARIO_3_AWB --timeout 90
+```
 
-## Known Limitations
+## Pilot capacity
 
-- **Single-worker constraint (`--workers 1`):** TMS `30 rpm` rate-limit windows and per-`(tenant, awb)` asyncio write locks live in process memory (`_LOOP_COORDINATORS` in `app/tms_client.py`), so horizontal multi-worker scaling without an external lock/rate store would split quota tracking.
-- **No production courier outcome proof:** Delivery completion rates (`31% → <24%` RTO target) can only be verified against live courier attempts, not the TMS sandbox.
-- **Render free tier & Neon cold starts:** Free-tier web services sleep after inactivity, so initial webhook or eval requests after idle periods incur cold-start latency.
-- **Single configured default tenant for poller/webhooks/chat:** Scheduled polling, webhooks, and public demo creation use the single `TMS_API_KEY` env var (whereas `/api/eval/*` accepts per-request `tms_api_key`).
-- **Offline tests vs live Render/Neon verification:** Unit and API tests run offline with mocked TMS/Gemini transports; live Render + Neon + Gemini `3.1-flash-lite` end-to-end verification is executed via `scripts/smoke_live.py` against `https://indiaaiopen.onrender.com`. Note that on the live Render deployment, `LLM_INPUT_COST_PER_1M_USD=0.25`, `LLM_OUTPUT_COST_PER_1M_USD=1.50`, and `USD_TO_INR=85.0` must be set in Render environment variables whenever `LLM_API_KEY` is configured.
+One [Render free service](https://render.com/docs/free) fits a 744-hour January within 750 shared monthly hours. [Neon](https://neon.com/pricing) can suspend when idle. `/health` performs no SQL, while startup and Ops activity can wake the database. The [Gemini project limits](https://ai.google.dev/gemini-api/docs/rate-limits) observed for Flash Lite were 15 requests/minute and 500/day, with 28-day peaks of 4/minute and 14/day. Monitor consumption through 31 January. These limits and cold starts preclude an uptime guarantee.
