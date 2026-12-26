@@ -27,16 +27,16 @@ Try [the simulator](https://indiaaiopen.onrender.com/chat) with **Missed deliver
 
 | Check | Observed result |
 | --- | --- |
-| Python tests | **332 passed**, one existing Starlette TestClient deprecation warning. `pip check` found no broken requirements. |
+| Python tests | **340 passed**, one existing Starlette TestClient deprecation warning. `pip check` found no broken requirements. |
 | Official sample | 300/300 actions and required fields |
 | Handwritten held-out set | 45/45 actions and required fields (kept separate from tuning) |
 | Unseen adversarial regression set | 28/28 actions and required fields |
-| Live smoke | **13/13 passed** against `https://indiaaiopen.onrender.com` (commit `7bd3a45`, Neon PostgreSQL at `0002`, official TMS sandbox, live `gemini-3.1-flash-lite`) |
-| Ops UI | `b9dec7a` passed local desktop and mobile Chrome checks. All six cases and four main views were checked on Render. |
+| Live smoke | **13/13 passed** against `https://indiaaiopen.onrender.com` (commit `16a35b7`, Neon PostgreSQL at `0002`, official TMS sandbox, live `gemini-3.1-flash-lite`) |
+| Ops UI | `b9dec7a` passed local desktop and mobile Chrome checks. `/chat` passed a fresh 5-turn live trial (`Rescued`) on `16a35b7` with 0 console/network errors. |
 
 The [offline harness](scripts/eval_harness.py) scored **373/373** (300/300 official, 45/45 held-out, 28/28 unseen adversarial) on both action accuracy and action-plus-field accuracy. Its assertions detected **0 PII leaks, 0 unauthorized promises, 0 premature/unexpected/duplicate writes, and 0 false rescues**. Execution was 100% deterministic with zero Gemini requests and ₹0.00 offline LLM cost. These results describe the fixtures; they do not measure live model accuracy or real courier delivery rates.
 
-The [live verifier](scripts/smoke_live.py) checked `/health`, `/chat`, Ops Basic Auth enforcement (`401` unauthenticated, `200` authenticated), all five TMS write contracts (`/reattempt`, `/address`, `/payment-mode`, `/rto`, `/opt-out`), duplicate confirmation idempotency, refusal of unauthorized promises (no writes), Ops pagination and analytics, and live `gemini-3.1-flash-lite` telemetry persisted to Neon (`awb=DLVSF25A5F32`, `conversation_id=e9c9a28a-b5f5-4c43-b967-66351a36950c`, `timeline_id=3857`, `prompt_tokens=173`, `completion_tokens=55`, `persisted_list_cost_inr=0.01068875`). The prepaid check verified the `PREPAID_PENDING` / `PAYMENT_LINK_SENT` workflow described in [Architecture](ARCHITECTURE.md).
+The [live verifier](scripts/smoke_live.py) checked `/health`, `/chat`, Ops Basic Auth enforcement (`401` unauthenticated, `200` authenticated), all five TMS write contracts (`/reattempt`, `/address`, `/payment-mode`, `/rto`, `/opt-out`), duplicate confirmation idempotency, refusal of unauthorized promises (no writes), Ops pagination and analytics, and live `gemini-3.1-flash-lite` telemetry persisted to Neon (`awb=DLVS35A02697`, `conversation_id=aa529a35-f3b5-437b-8ceb-c7192364d308`, `timeline_id=4076`, `prompt_tokens=1195`, `completion_tokens=213`, `persisted_list_cost_inr=0.05255125`). The prepaid check verified the `PREPAID_PENDING` / `PAYMENT_LINK_SENT` workflow described in [Architecture](ARCHITECTURE.md).
 
 ## Requirement traceability
 
@@ -46,8 +46,8 @@ Paths below are relative to the [live service](https://indiaaiopen.onrender.com/
 | --- | --- | --- |
 | M1 · Discovery | [Users, baseline, scope, risks and pilot measures](docs/discovery.md) | Discovery note and `GET /api/ops/metrics` |
 | M2 · TMS integration | [Client](app/tms_client.py), [staged poller](app/poller.py), [ledger](app/ledger.py) | `POST /api/ops/poll`, `GET /api/ops/poll/status`, `POST /api/webhooks/ndr` |
-| M3 · Stateful outreach | [State store](app/state_store.py), [agent](app/agent.py), [templates](app/reply_templates.py) | `POST /api/chat/start`, `GET /api/chat/{id}`, `POST /api/chat/{id}/messages` |
-| M4 · Decisions and confirmed outcomes | [Agent](app/agent.py), [contracts](app/tms_contracts.py), [write-back](app/writeback_service.py), [eval routes](app/main.py) | Both eval POSTs below and five TMS operations in [Architecture](ARCHITECTURE.md) |
+| M3 · Stateful outreach | [State store](app/state_store.py), [memory](app/memory.py), [agent](app/agent.py), [templates](app/reply_templates.py) | `POST /api/chat/start`, `GET /api/chat/{id}`, `POST /api/chat/{id}/messages` |
+| M4 · Decisions and confirmed outcomes | [Agent](app/agent.py), [policy validator](app/policy_validator.py), [contracts](app/tms_contracts.py), [write-back](app/writeback_service.py), [eval routes](app/main.py) | Both eval POSTs below and five TMS operations in [Architecture](ARCHITECTURE.md) |
 | M5 · Ops and handoff | [Ops API](app/ops_routes.py), [console](app/static/index.html), [ownership](app/conversation_policy.py) | `GET /`, `GET /api/ops/conversations` and `/{id}` detail. POST `/takeover`, `/reply` or `/reminder` under the detail path. |
 | M6 · Privacy and safety | [Privacy](app/privacy_policy.py), [access](app/access_policy.py), [local parsing](app/pii.py), [validators](app/validators.py) | Chat and eval turns, STOP suppression, restricted Ops detail and `GET /api/ops/system-health` |
 | G1 · Evaluation and economics | [Harness](scripts/eval_harness.py), [Gemini client](app/llm_client.py), [usage records](app/models.py), [SQL analytics](app/state_store.py) | Offline commands below and `GET /api/ops/analytics` |
