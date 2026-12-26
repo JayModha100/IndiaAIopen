@@ -57,6 +57,7 @@ class Settings:
     reminder_after_minutes: int = 30
     escalate_after_minutes: int = 60
     outreach_batch_size: int = 25
+    ops_auth_enabled: bool = True
     ops_username: str = "ops"
     ops_password: str = ""
     webhook_secret: str = field(default="", repr=False)
@@ -135,6 +136,7 @@ def load_settings() -> Settings:
             os.getenv("ESCALATE_AFTER_MINUTES"), 60, minimum=1
         ),
         outreach_batch_size=_parse_int(os.getenv("OUTREACH_BATCH_SIZE"), 25, minimum=0),
+        ops_auth_enabled=_parse_bool(os.getenv("OPS_AUTH_ENABLED"), default=True),
         ops_username=os.getenv("OPS_USERNAME", "ops"),
         ops_password=os.getenv("OPS_PASSWORD", ""),
         webhook_secret=os.getenv("WEBHOOK_SECRET", ""),

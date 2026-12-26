@@ -116,6 +116,7 @@ def _configure_app(
     monkeypatch,
     handler,
     *,
+    ops_auth_enabled: bool = True,
     ops_username: str = "ops",
     ops_password: str = "super-secret-ops-pass",
     webhook_secret: str = "whsec-test-123",
@@ -139,6 +140,7 @@ def _configure_app(
         llm_api_key="",
         enable_eval_hooks=enable_eval_hooks,
         enable_poller=False,
+        ops_auth_enabled=ops_auth_enabled,
         ops_username=ops_username,
         ops_password=ops_password,
         webhook_secret=webhook_secret,
@@ -204,6 +206,60 @@ def test_ops_auth_requires_credentials_and_refuses_unset_password(tmp_path, monk
             assert client.get("/", auth=("ops", "")).status_code == 401
             assert client.get("/api/ops/metrics", auth=("ops", "")).status_code == 401
             assert client.post("/api/ops/poll", auth=("ops", "")).status_code == 401
+    finally:
+        _cleanup_app_state()
+
+
+def test_ops_auth_enabled_flag_toggles_basic_auth_while_preserving_eval_isolation(
+    tmp_path, monkeypatch
+) -> None:
+    from app.config import load_settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("app.config.load_dotenv", lambda *args, **kwargs: False)
+    monkeypatch.delenv("OPS_AUTH_ENABLED", raising=False)
+    assert load_settings().ops_auth_enabled is True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [], "next_page": None})
+
+    try:
+        # Public demo mode: OPS_AUTH_ENABLED=false bypasses Basic Auth on / and /api/ops/*
+        session_factory, _ = _configure_app(
+            tmp_path, monkeypatch, handler, ops_auth_enabled=False
+        )
+        with session_factory() as session:
+            upsert_shipment_from_ndr(
+                session,
+                _sample_ndr("EVALISO999"),
+                tenant_api_key="eval-other-tenant",
+            )
+            eval_conv = create_conversation(
+                session,
+                "EVALISO999",
+                channel="eval",
+                language="en",
+                eval_tms_api_key="eval-other-tenant",
+            )
+            eval_id = eval_conv.id
+
+        with TestClient(app) as client:
+            assert client.get("/").status_code == 200
+            assert client.get("/api/ops/analytics").status_code == 200
+            # Tenant/eval isolation remains enforced even without Basic Auth
+            assert (
+                client.post(
+                    f"/api/ops/conversations/{eval_id}/takeover",
+                    json={"enabled": True},
+                ).status_code
+                == 403
+            )
+
+        # Default enforced mode: OPS_AUTH_ENABLED=true requires Basic Auth (401)
+        _configure_app(tmp_path, monkeypatch, handler, ops_auth_enabled=True)
+        with TestClient(app) as client:
+            assert client.get("/").status_code == 401
+            assert client.get("/api/ops/analytics").status_code == 401
     finally:
         _cleanup_app_state()
 

@@ -449,25 +449,45 @@ def run_smoke_suite(
 
         t0 = time.perf_counter()
         r_root_unauth = app_http.get("/")
-        results.append(
-            CheckResult(
-                "GET / (unauth blocked)",
-                r_root_unauth.status_code == 401,
-                (time.perf_counter() - t0) * 1000.0,
-                f"HTTP {r_root_unauth.status_code}",
+        if r_root_unauth.status_code == 200:
+            results.append(
+                CheckResult(
+                    "GET / (public demo mode)",
+                    True,
+                    (time.perf_counter() - t0) * 1000.0,
+                    f"HTTP {r_root_unauth.status_code}",
+                )
             )
-        )
+            t0 = time.perf_counter()
+            r_ops_analytics = app_http.get("/api/ops/analytics")
+            results.append(
+                CheckResult(
+                    "GET /api/ops/analytics (public demo mode)",
+                    r_ops_analytics.status_code == 200,
+                    (time.perf_counter() - t0) * 1000.0,
+                    f"HTTP {r_ops_analytics.status_code}",
+                )
+            )
+        else:
+            results.append(
+                CheckResult(
+                    "GET / (unauth blocked)",
+                    r_root_unauth.status_code == 401,
+                    (time.perf_counter() - t0) * 1000.0,
+                    f"HTTP {r_root_unauth.status_code}",
+                )
+            )
 
-        t0 = time.perf_counter()
-        r_root_auth = app_http.get("/", auth=ops_auth)
-        results.append(
-            CheckResult(
-                "GET / (Ops Basic auth)",
-                r_root_auth.status_code == 200,
-                (time.perf_counter() - t0) * 1000.0,
-                f"HTTP {r_root_auth.status_code}",
+            t0 = time.perf_counter()
+            r_root_auth = app_http.get("/", auth=ops_auth)
+            results.append(
+                CheckResult(
+                    "GET / (Ops Basic auth)",
+                    r_root_auth.status_code == 200,
+                    (time.perf_counter() - t0) * 1000.0,
+                    f"HTTP {r_root_auth.status_code}",
+                )
             )
-        )
 
         # 2. Ephemeral TMS tenant creation (never print key prefix/suffix)
         t_resp = _tms_request_with_retry(

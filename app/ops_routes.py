@@ -147,6 +147,8 @@ def _verify_ops_credentials(
     runtime_settings: config_module.Settings,
 ) -> None:
     """Enforce HTTP Basic auth with constant-time compare; refuse if OPS_PASSWORD unset."""
+    if not runtime_settings.ops_auth_enabled:
+        return
     expected_pass = runtime_settings.ops_password or ""
     expected_user = runtime_settings.ops_username or ""
     if not expected_pass or credentials is None:
@@ -178,6 +180,8 @@ def require_ops_auth(
 ) -> str:
     """FastAPI dependency protecting Ops UI and /api/ops/* endpoints."""
     runtime_settings = get_runtime_settings(request)
+    if not runtime_settings.ops_auth_enabled:
+        return runtime_settings.ops_username or "ops"
     _verify_ops_credentials(credentials, runtime_settings)
     return credentials.username if credentials else ""
 
