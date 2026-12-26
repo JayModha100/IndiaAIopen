@@ -38,28 +38,24 @@ In the current manual workflow, NDR desk agents work from spreadsheets and place
 ## 5. Scope & Non-Scope (5-Day Pilot Build)
 
 ### In Scope (Milestones M1–M6)
-- **Resilient TMS Integration:** Automated TMS polling as the primary ingestion path (since webhooks drop events), backed by a rate-limited, idempotent TMS client.
-- **Multilingual WhatsApp-Style Web Chat:** Automated outreach and interactive resolution tailored per NDR reason code, with replies in **English, Hinglish, Hindi (Devanagari script), and Tamil (Tamil script)** explicitly in scope.
-- **Action Guardrails & Validation:** Explicit customer confirmation before any TMS write-back; IST delivery date validation (`Asia/Kolkata`, today through +3 days, excluding Sundays); and 6-digit Indian pincode serviceability checks.
+- **Resilient TMS Integration:** Automated/manual TMS polling (`ENABLE_POLLER` or bounded sync via `list_ndr_pages_with_cursor` per-tenant cursor) plus webhook verification, backed by a rate-limited, idempotent TMS client.
+- **Multilingual WhatsApp-Style Web Chat:** Automated outreach and resolution per NDR reason code across **English, Hinglish, Hindi (Devanagari), and Tamil**.
+- **Action Guardrails & Validation:** Explicit confirmation before any TMS write-back; IST date and same-day slot cutoffs (`Asia/Kolkata`, today..+3 days, no Sundays; cutoffs `12:00` morning, `17:00` afternoon, `20:00` evening); 6-digit Indian pincode serviceability checks.
 - **Edge-Case Handling:**
-  - *No reply:* Send 1 reminder, then hand off to Ops.
-  - *Refusal:* Politely confirm; if the customer confirms they refuse or never ordered, write RTO to the TMS.
-  - *Abuse:* Polite close, offer Ops contact, and perform no TMS write-back.
-  - *Opt-out (`STOP`):* STOP → immediately call the opt-out endpoint, send one opt-out confirmation message, and suppress all further outbound messages.
-- **Ops Console & Auditability:** Per-shipment timeline, status filters, live chat view, human takeover, and pilot metrics dashboard.
-- **Privacy, Compliance & Eval Hooks:** Strict PII masking (zero phone numbers or addresses sent to the LLM or logs), hard blocks against refund/discount promises, and `/api/eval/*` hooks gated by `ENABLE_EVAL_HOOKS` (default `false`).
+  - *No reply:* Send 1 reminder after 30m, then escalate to Ops at 60m via a decoupled reminder sweep (`ENABLE_REMINDER_SWEEP`, `REMINDER_SWEEP_INTERVAL_SECONDS`, 0 TMS calls).
+  - *Refusal:* Politely confirm; if confirmed refused or never ordered, write RTO to TMS.
+  - *Abuse:* Polite close, offer Ops contact, no TMS write-back.
+  - *Opt-out (`STOP`):* STOP → immediately call opt-out endpoint, send one confirmation message, suppress all further outbound messages.
+- **Ops Console & Auditability:** Per-shipment timeline, status filters, live chat, human takeover, and pilot analytics.
+- **Privacy, Compliance & Eval Hooks:** PII masking before LLM or logs, blocks against refund/discount promises, and `/api/eval/*` gated by `ENABLE_EVAL_HOOKS`.
 
 ### Out of Scope
-- Outbound voice calling.
-- Per-brand custom configuration UI.
-- Issuing refunds, discounts, or compensation.
-- Courier route optimization.
-- Official Meta WhatsApp Business API onboarding (pilot uses a WhatsApp-style web chat simulator).
+- Outbound voice calling, per-brand config UI, refunds/discounts/compensation, courier route optimization, and Meta WhatsApp Business API onboarding (uses web chat simulator).
 
 ## 6. Key Risks & Mitigations
 
-1. **Legacy TMS Fragility (`30 rpm` limit, `5xx` errors, dropped write responses → courier duplicate-booking penalties):** Enforce a priority queue prioritizing TMS writes and single-AWB/pincode lookups over background polling, apply `429`/`Retry-After` and `5xx` exponential backoff, and store **one `Idempotency-Key` per confirmed intent** in a restart-persistent write-back ledger prior to calling the TMS.
-2. **PII Leakage to Third-Party AI or Logs:** Run local deterministic address/pincode parsing and PII redaction before any LLM call or log write; invoke the LLM solely on redacted free text.
-3. **Unauthorized Brand Promises:** Enforce strict system prompt constraints paired with a deterministic output guardrail blocking refund, discount, or free-delivery commitments.
-4. **Free-Tier Host Restarts Wiping State:** Persist shipments, conversations, timelines, and the write-back ledger in a restart-persistent database configured via `DATABASE_URL`.
-5. **LLM Rate Limits (`429`):** Keep `LLM_MODEL` configurable via environment variables, handle routine paths deterministically (`STOP`, date/pincode validation, address parsing), and apply `429` retry/backoff on LLM calls.
+1. **Legacy TMS Fragility (`30 rpm` limit, `5xx` errors, dropped writes → duplicate-booking penalties):** Priority queue favoring writes and single-AWB/pincode lookups over polling, `429`/`Retry-After` and `5xx` backoff, bounded polling (`ENABLE_POLLER=false` in prod), and **one `Idempotency-Key` per confirmed intent** persisted before calling TMS.
+2. **PII Leakage:** Local address/pincode parsing and PII redaction before any LLM call or log write; invoke LLM solely on redacted free text.
+3. **Unauthorized Promises:** Prompt constraints plus deterministic guardrail blocking refund, discount, or free-delivery promises.
+4. **Single-Worker Render & Neon Free-Tier Constraints:** Persist state in Neon PostgreSQL (`DATABASE_URL`), run single-worker Uvicorn (`--workers 1`) so in-process rate limits/locks stay coherent, and decouple the 30-minute reminder sweep (`REMINDER_SWEEP_INTERVAL_SECONDS=1800`) from TMS polling so Neon can auto-suspend when idle.
+5. **LLM Rate Limits & Latency (`429` / timeout):** Keep `LLM_MODEL` env-configurable (`gemini-3.1-flash-lite`), handle routine paths deterministically, and enforce a 10s deadline plus `429` backoff.

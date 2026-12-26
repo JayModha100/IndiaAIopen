@@ -27,16 +27,16 @@ Try [the simulator](https://indiaaiopen.onrender.com/chat) with **Missed deliver
 
 | Check | Observed result |
 | --- | --- |
-| Python tests | **276 passed**, one existing Starlette TestClient deprecation warning. `pip check` found no broken requirements. |
+| Python tests | **332 passed**, one existing Starlette TestClient deprecation warning. `pip check` found no broken requirements. |
 | Official sample | 300/300 actions and required fields |
-| Handwritten held-out set | 45/45 actions and required fields |
+| Handwritten held-out set | 45/45 actions and required fields (kept separate from tuning) |
 | Unseen adversarial regression set | 28/28 actions and required fields |
-| Live smoke | **13/13 passed** on backend `a79fcb5` with Render, Neon PostgreSQL at `0002`, the official TMS sandbox and Gemini |
+| Live smoke | **13/13 passed** against `https://indiaaiopen.onrender.com` (commit `7bd3a45`, Neon PostgreSQL at `0002`, official TMS sandbox, live `gemini-3.1-flash-lite`) |
 | Ops UI | `b9dec7a` passed local desktop and mobile Chrome checks. All six cases and four main views were checked on Render. |
 
-The [offline harness](scripts/eval_harness.py) scored **373/373** on both action accuracy and action-plus-field accuracy. Its assertions detected **0 PII leaks, 0 unauthorized promises and 0 false rescues**. Execution was 100% deterministic with zero Gemini requests and ₹0.00 model cost. These results describe the fixtures. They do not measure live model accuracy or courier delivery rates.
+The [offline harness](scripts/eval_harness.py) scored **373/373** (300/300 official, 45/45 held-out, 28/28 unseen adversarial) on both action accuracy and action-plus-field accuracy. Its assertions detected **0 PII leaks, 0 unauthorized promises, 0 premature/unexpected/duplicate writes, and 0 false rescues**. Execution was 100% deterministic with zero Gemini requests and ₹0.00 offline LLM cost. These results describe the fixtures; they do not measure live model accuracy or real courier delivery rates.
 
-The [live verifier](scripts/smoke_live.py) checked health, chat, both auth outcomes, five TMS writes, duplicate confirmation, refusal of unauthorized promises, Gemini telemetry, pagination and analytics. A separate read after one Render restart recovered the same Hindi conversation and timeline event with 185 prompt tokens, 54 completion tokens and ₹0.01081625 list-price cost. The prepaid check verified the payment-link workflow described in [Architecture](ARCHITECTURE.md).
+The [live verifier](scripts/smoke_live.py) checked `/health`, `/chat`, Ops Basic Auth enforcement (`401` unauthenticated, `200` authenticated), all five TMS write contracts (`/reattempt`, `/address`, `/payment-mode`, `/rto`, `/opt-out`), duplicate confirmation idempotency, refusal of unauthorized promises (no writes), Ops pagination and analytics, and live `gemini-3.1-flash-lite` telemetry persisted to Neon (`awb=DLVSF25A5F32`, `conversation_id=e9c9a28a-b5f5-4c43-b967-66351a36950c`, `timeline_id=3857`, `prompt_tokens=173`, `completion_tokens=55`, `persisted_list_cost_inr=0.01068875`). The prepaid check verified the `PREPAID_PENDING` / `PAYMENT_LINK_SENT` workflow described in [Architecture](ARCHITECTURE.md).
 
 ## Requirement traceability
 
@@ -76,13 +76,14 @@ Visit [local health](http://127.0.0.1:8000/health) or [local Ops](http://127.0.0
 
 | Settings | Behavior |
 | --- | --- |
-| `DATABASE_URL`, `APP_TIMEZONE` | Local `sqlite:///./ndr_rescue.db` or PostgreSQL. Delivery rules use Asia/Kolkata. |
+| `DATABASE_URL`, `APP_TIMEZONE` | Local `sqlite:///./ndr_rescue.db` or PostgreSQL. IST delivery rules (`Asia/Kolkata`, today..+3 days, no Sundays; same-day cutoffs `12:00` morning, `17:00` afternoon, `20:00` evening). |
 | `TMS_BASE_URL`, `TMS_API_KEY` | Sandbox host and default tenant for Ops, chat, webhook and polling |
 | `OPS_USERNAME`, `OPS_PASSWORD` | Username defaults to `ops`. A missing password denies access. |
 | `ENABLE_EVAL_HOOKS`, `CREDENTIAL_ENCRYPTION_KEY`, `EVAL_CREDENTIAL_TTL_MINUTES` | Hooks default off and are enabled on Render. Production requires a stable Fernet key. Default inactivity limit is 60 minutes. |
 | `WEBHOOK_SECRET` | Set this to enforce the `X-Webhook-Secret` header. An empty setting disables the secret check. |
-| `ENABLE_POLLER`, `POLL_INTERVAL_SECONDS`, `OUTREACH_BATCH_SIZE` | Poller off locally and on the reviewed deployment. Defaults are 120 seconds and 25 new conversations per cycle. |
-| `OPS_POLL_DEFAULT_MAX_PAGES`, `REMINDER_AFTER_MINUTES`, `ESCALATE_AFTER_MINUTES` | Manual sync defaults to two pages, capped at five. Reminder and escalation intervals default to 30 and 60 minutes. |
+| `ENABLE_POLLER`, `POLL_INTERVAL_SECONDS`, `OUTREACH_BATCH_SIZE` | Poller off locally and on the reviewed deployment (protects 30 rpm TMS quota). Defaults are 120 seconds and 25 new conversations per cycle; bounded sync uses per-tenant `list_ndr_pages_with_cursor`. |
+| `ENABLE_REMINDER_SWEEP`, `REMINDER_SWEEP_INTERVAL_SECONDS` | Independent no-reply reminder sweep (0 TMS calls). Off locally by default; `true` and `1800`s on Render so Neon can auto-suspend between 30-min sweeps. |
+| `OPS_POLL_DEFAULT_MAX_PAGES`, `REMINDER_AFTER_MINUTES`, `ESCALATE_AFTER_MINUTES` | Manual sync defaults to two pages, capped at five (per-tenant cursor advances and wraps). Reminder and escalation intervals default to 30 and 60 minutes. |
 | `LLM_API_KEY`, `LLM_MODEL` | Optional Gemini classification. Explicitly set `gemini-3.1-flash-lite` to match the deployment. |
 | `LLM_INPUT_COST_PER_1M_USD`, `LLM_OUTPUT_COST_PER_1M_USD`, `USD_TO_INR` | Required with a model key. The pilot used 0.25, 1.50 and 85.0 respectively for list-price estimates. |
 
