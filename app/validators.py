@@ -6,7 +6,8 @@ from zoneinfo import ZoneInfo
 
 from app.config import settings
 
-VALID_SLOTS: frozenset[str] = frozenset({"morning", "afternoon", "evening"})
+_SLOT_CUTOFF_HOUR = {"morning": 12, "afternoon": 17, "evening": 20}
+VALID_SLOTS: frozenset[str] = frozenset(_SLOT_CUTOFF_HOUR)
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _PINCODE_RE = re.compile(r"^[0-9]{6}$")
 
@@ -28,9 +29,11 @@ def _to_ist(now_ist: datetime | None = None) -> datetime:
 
 def get_valid_reattempt_dates(now_ist: datetime | None = None) -> list[str]:
     """Return valid YYYY-MM-DD dates from IST today through +3 days, excluding Sundays."""
-    today_ist = _to_ist(now_ist).date()
+    now = _to_ist(now_ist)
+    today_ist = now.date()
     valid_dates: list[str] = []
-    for offset in range(4):
+    first_offset = 1 if now.hour >= _SLOT_CUTOFF_HOUR["evening"] else 0
+    for offset in range(first_offset, 4):
         candidate = today_ist + timedelta(days=offset)
         if candidate.weekday() != 6:  # 6 == Sunday
             valid_dates.append(candidate.isoformat())
@@ -52,7 +55,8 @@ def validate_reattempt(
     except ValueError as exc:
         raise ValueError(f"Invalid calendar date: {clean_date}") from exc
 
-    today_ist = _to_ist(now_ist).date()
+    now = _to_ist(now_ist)
+    today_ist = now.date()
     max_date = today_ist + timedelta(days=3)
 
     if parsed_date < today_ist:
@@ -69,6 +73,8 @@ def validate_reattempt(
     if not isinstance(slot, str) or slot not in VALID_SLOTS:
         allowed = ", ".join(sorted(VALID_SLOTS))
         raise ValueError(f"Invalid slot {slot!r}. Must be one of: {allowed}.")
+    if parsed_date == today_ist and now.hour >= _SLOT_CUTOFF_HOUR[slot]:
+        raise ValueError(f"Today's {slot} slot has already passed in IST.")
 
 
 def validate_pincode(pincode: str) -> str:

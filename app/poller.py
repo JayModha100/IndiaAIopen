@@ -69,6 +69,12 @@ def _customer_replied_after_reminder(
 
 
 _poll_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+_next_poll_page: dict[str, int] = {}
+
+
+def reset_poll_cursors() -> None:
+    """Clear per-tenant in-process polling page cursors (for test isolation)."""
+    _next_poll_page.clear()
 
 
 async def _worker(fn, *args):
@@ -84,8 +90,36 @@ async def _worker(fn, *args):
 async def ingest_ndr_pages(
     session_factory: sessionmaker[Session], tms_client: TMSClient,
     api_key: str, max_pages: int | None = None,
-) -> dict[str, int]:
-    """Persist LOW-priority pages independently of outreach."""
+) -> dict[str, int | None]:
+    """Persist LOW-priority pages independently of outreach, advancing per-tenant cursor."""
+    tenant_key_hash = compute_api_key_fingerprint(api_key) if api_key else ""
+    supports_cursor = isinstance(tms_client, TMSClient) or (
+        "list_ndr_pages_with_cursor" in getattr(tms_client, "__dict__", {})
+    )
+    if supports_cursor and max_pages is not None:
+        start_page = _next_poll_page.get(tenant_key_hash, 1)
+        records, next_page = await tms_client.list_ndr_pages_with_cursor(
+            status="open",
+            per_page=50,
+            start_page=start_page,
+            max_pages=max_pages,
+            api_key=api_key,
+        )
+        _next_poll_page[tenant_key_hash] = next_page if next_page is not None else 1
+        summary = await _worker(_ingest_records, session_factory, records, api_key)
+        return {**summary, "start_page": start_page, "next_page": next_page}
+
+    if supports_cursor:
+        records, _ = await tms_client.list_ndr_pages_with_cursor(
+            status="open",
+            per_page=50,
+            start_page=1,
+            max_pages=None,
+            api_key=api_key,
+        )
+        _next_poll_page[tenant_key_hash] = 1
+        return await _worker(_ingest_records, session_factory, records, api_key)
+
     records = await tms_client.list_ndr_pages(
         status="open", per_page=50, max_pages=max_pages, api_key=api_key,
     )
@@ -248,6 +282,7 @@ def sweep_no_reply_reminders(
             Conversation.channel == "web_chat",
             Conversation.tenant_fingerprint == expected_fp,
             Conversation.state.notin_(list(CLOSED_CONVERSATION_STATES)),
+            Conversation.resolved_at.is_(None),
             Conversation.human_takeover.is_(False),
             Conversation.opted_out.is_(False),
         )

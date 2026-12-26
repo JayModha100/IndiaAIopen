@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
+import httpx
 import pytest
 from sqlalchemy import event
 
@@ -13,6 +14,7 @@ from app import config, poller
 from app.db import create_db_engine, create_session_factory, init_db
 from app.ledger import compute_api_key_fingerprint
 from app.main import app
+from app.tms_client import TMSClient
 from app.models import Conversation, DeliveryAttempt, Message, Shipment, TimelineEvent
 from app.state_store import (
     add_message, create_conversation, record_phone_opt_out, upsert_shipment_from_ndr,
@@ -40,6 +42,38 @@ def factory(tmp_path):
         yield create_session_factory(engine)
     finally:
         engine.dispose()
+
+
+def test_bounded_cursor_advances_and_wraps_per_tenant(factory):
+    seen = {KEY: [], "second": []}
+
+    def feed(request):
+        key = request.headers["authorization"].split()[-1]
+        page = int(request.url.params["page"])
+        seen[key].append(page)
+        return httpx.Response(200, json={
+            "data": [ndr(page if key == KEY else page + 10)],
+            "next_page": page + 1 if page < 5 else None,
+        })
+
+    async def run():
+        async with TMSClient(api_key=KEY, session_factory=factory,
+                             transport=httpx.MockTransport(feed)) as client:
+            results = []
+            for key in (KEY, "second", KEY, KEY, "second", KEY):
+                results.append(await poller.poll_open_ndrs(factory, client, key, max_pages=2))
+            assert seen[KEY] == [1, 2, 3, 4, 5, 1, 2], seen
+            assert seen["second"] == [1, 2, 3, 4]
+            assert [(r["start_page"], r["next_page"]) for r in results] == [
+                (1, 3), (1, 3), (3, 5), (5, None), (3, 5), (1, 3),
+            ]
+            with factory() as db:
+                assert {row.awb for row in db.query(Shipment).filter_by(tenant_fingerprint=TENANT)} == {
+                    ndr(i)["awb"] for i in range(1, 6)
+                }
+            assert await client.list_ndr_pages("open", 50, 1, KEY, start_page=4) == [ndr(4)]
+
+    asyncio.run(run())
 
 
 def test_ingestion_and_oldest_first_batches(factory):

@@ -577,18 +577,20 @@ class TMSClient:
         )
         return _safe_parse_json(response)
 
-    async def list_ndr_pages(
+    async def list_ndr_pages_with_cursor(
         self,
         status: str = "open",
         per_page: int = 50,
+        start_page: int = 1,
         max_pages: int | None = None,
         api_key: str | None = None,
-    ) -> list[dict[str, Any]]:
-        """Paginate GET /v1/ndr at LOW priority until next_page is None or max_pages reached."""
+    ) -> tuple[list[dict[str, Any]], int | None]:
+        """Paginate GET /v1/ndr from start_page at LOW priority; return (items, next_page)."""
         resolved_key = self._resolve_api_key(api_key)
         results: list[dict[str, Any]] = []
-        page = 1
+        page = max(1, int(start_page))
         pages_fetched = 0
+        next_page: int | None = page
 
         while True:
             if max_pages is not None and pages_fetched >= max_pages:
@@ -605,12 +607,32 @@ class TMSClient:
             if isinstance(items, list):
                 results.extend(items)
             pages_fetched += 1
-            next_page = payload.get("next_page")
-            if next_page is None:
+            raw_next = payload.get("next_page")
+            if raw_next is None:
+                next_page = None
                 break
-            page = int(next_page)
+            next_page = int(raw_next)
+            page = next_page
 
-        return results
+        return results, next_page
+
+    async def list_ndr_pages(
+        self,
+        status: str = "open",
+        per_page: int = 50,
+        max_pages: int | None = None,
+        api_key: str | None = None,
+        start_page: int = 1,
+    ) -> list[dict[str, Any]]:
+        """Paginate GET /v1/ndr at LOW priority until next_page is None or max_pages reached."""
+        items, _ = await self.list_ndr_pages_with_cursor(
+            status=status,
+            per_page=per_page,
+            start_page=start_page,
+            max_pages=max_pages,
+            api_key=api_key,
+        )
+        return items
 
     async def get_shipment(
         self, awb: str, api_key: str | None = None

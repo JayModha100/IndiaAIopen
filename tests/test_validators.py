@@ -28,9 +28,31 @@ def test_get_valid_reattempt_dates_excludes_sunday() -> None:
     ]
 
 
+@pytest.mark.parametrize("hour", [9, 12, 14, 17, 20, 21])
+@pytest.mark.parametrize("slot,cutoff", [("morning", 12), ("afternoon", 17), ("evening", 20)])
+def test_today_slot_cutoffs(hour, slot, cutoff):
+    now = datetime(2026, 12, 21, hour, tzinfo=IST)
+    if hour >= cutoff:
+        with pytest.raises(ValueError, match="passed"):
+            validate_reattempt("2026-12-21", slot, now)
+    else:
+        validate_reattempt("2026-12-21", slot, now)
+    validate_reattempt("2026-12-22", slot, now)
+    assert ("2026-12-21" in get_valid_reattempt_dates(now)) == (hour < 20)
+
+
+def test_today_slot_list_uses_ist_from_utc():
+    before = datetime(2026, 12, 21, 14, 29, tzinfo=timezone.utc)
+    assert "2026-12-21" in get_valid_reattempt_dates(before)
+    validate_reattempt("2026-12-21", "evening", before)
+    assert get_valid_reattempt_dates(before.replace(minute=30)) == [
+        "2026-12-22", "2026-12-23", "2026-12-24"
+    ]
+
+
 def test_validate_reattempt_today_and_plus_3_allowed() -> None:
     # Monday 2026-12-21 IST -> Mon..Thu all non-Sunday
-    now_mon = datetime(2026, 12, 21, 14, 0, tzinfo=IST)
+    now_mon = datetime(2026, 12, 21, 9, 0, tzinfo=IST)
     validate_reattempt("2026-12-21", "morning", now_ist=now_mon)
     validate_reattempt("2026-12-24", "evening", now_ist=now_mon)
 

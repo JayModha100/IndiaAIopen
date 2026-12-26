@@ -20,6 +20,79 @@ from app.state_store import (
 from app.tms_client import TMSClient
 
 
+@pytest.mark.parametrize("enabled,key", [(True, "offline-key"), (False, "offline-key"), (True, "")])
+def test_independent_reminder_lifespan(tmp_path, monkeypatch, enabled, key):
+    import asyncio
+    from fastapi import FastAPI
+    from app import config, main
+
+    monkeypatch.setattr(config, "load_dotenv", lambda: None)
+    monkeypatch.setenv("ENABLE_POLLER", "false")
+    monkeypatch.setenv("ENABLE_REMINDER_SWEEP", str(enabled))
+    monkeypatch.setenv("TMS_API_KEY", key)
+    monkeypatch.setenv("REMINDER_SWEEP_INTERVAL_SECONDS", "1800")
+    runtime = config.load_settings()
+    assert not runtime.enable_poller
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'background.db'}")
+    init_db(engine)
+    factory = create_session_factory(engine)
+    monkeypatch.setattr(main, "init_db", lambda: None)
+    app = FastAPI()
+    app.state.settings_override = runtime
+    app.state.session_factory = factory
+    calls = []
+
+    async def unexpected_http(self, request, **kwargs):
+        calls.append(request.method)
+        raise AssertionError("No network calls expected")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", unexpected_http)
+    old = datetime.now(timezone.utc) - timedelta(days=1)
+    with factory() as s:
+        for idx, tenant in ((51, "offline-key"), (52, "other-key")):
+            ship = upsert_shipment_from_ndr(s, _make_ndr(idx), tenant_api_key=tenant)
+            conv = create_conversation(s, ship.awb, channel="web_chat")
+            add_message(s, conv.id, "agent", "Opener").created_at = old
+            s.commit()
+        ev = upsert_shipment_from_ndr(s, _make_ndr(53), tenant_api_key="eval-test")
+        expired = create_conversation(s, ev.awb, channel="eval", eval_tms_api_key="eval-test")
+        expired.started_at = expired.last_message_at = old
+        s.commit()
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        swept = asyncio.Event()
+        sweeps = []
+
+        def observe(session, **kwargs):
+            result = sweep_no_reply_reminders(session, **kwargs)
+            sweeps.append(result)
+            loop.call_soon_threadsafe(swept.set)
+            return result
+
+        monkeypatch.setattr(main, "sweep_no_reply_reminders", observe)
+        before = asyncio.all_tasks()
+        async with main.lifespan(app):
+            await asyncio.sleep(0)
+            tasks = asyncio.all_tasks() - before
+            if enabled and key:
+                assert tasks, "Poller disabled and no independent reminder task started"
+                await asyncio.wait_for(swept.wait(), timeout=5)
+                assert sweeps == [{"reminded": 1, "escalated": 0}]
+            else:
+                assert not tasks and not sweeps
+        assert all(task.done() for task in tasks)
+        assert not calls
+        with factory() as s:
+            assert s.query(Conversation).filter_by(reminder_sent=True).count() == int(bool(enabled and key))
+            assert not s.query(Conversation).filter_by(awb="POLLAWB052").one().reminder_sent
+            assert bool(s.query(Conversation).filter_by(channel="eval").one().eval_tms_api_key) == (not (enabled and key))
+    try:
+        asyncio.run(run())
+    finally:
+        engine.dispose()
+
+
 def _make_ndr(idx: int, *, phone: str | None = None, reason: str = "CUSTOMER_NOT_REACHABLE") -> dict:
     return {
         "awb": f"POLLAWB{idx:03d}",
@@ -290,6 +363,31 @@ def test_sweep_no_reply_reminders_tracks_last_agent_msg_and_reminder_escalation_
         assert ship.outcome_action == "no_reply"
         msg_count_after = session.query(Message).filter(Message.conversation_id == conv.id).count()
         assert msg_count_after == msg_count_before
+
+
+def test_sweep_skips_resolution_timestamp_even_with_stale_state(tmp_path):
+    engine = create_db_engine(f"sqlite:///{tmp_path / 'resolved.db'}")
+    init_db(engine)
+    t0 = datetime(2026, 12, 21, 9, tzinfo=timezone.utc)
+    try:
+        with create_session_factory(engine)() as s:
+            for idx, state, stamp, reminded in (
+                (41, "resolved", None, False),
+                (42, "awaiting_info", t0, False),
+                (43, "awaiting_info", t0, True),
+            ):
+                ship = upsert_shipment_from_ndr(s, _make_ndr(idx), tenant_api_key="t-key")
+                c = create_conversation(s, ship.awb, channel="web_chat")
+                msg = add_message(s, c.id, "agent", "Already handled")
+                msg.created_at = t0
+                c.state, c.resolved_at, c.reminder_sent = state, stamp, reminded
+                s.commit()
+            assert sweep_no_reply_reminders(s, t0 + timedelta(days=1), tenant_api_key="t-key") == {
+                "reminded": 0, "escalated": 0
+            }
+            assert s.query(Message).count() == 3
+    finally:
+        engine.dispose()
 
 
 def test_sweep_skips_takeover_opted_out_and_customer_last_message(tmp_path) -> None:

@@ -66,9 +66,9 @@ _TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
 _DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
 _HINGLISH_CUE_RE = re.compile(
     r"\b(?:haan|ha|han|nahi|kal|parso|subah|shaam|sham|dopahar|galat|bhej|chahiye|"
-    r"kya|karo|theek|thik|paas|pas|pagal|bekaar|bekar|wapas|abhi|hai|aaj|bhaiya|"
-    r"dimaag|dimag|mat|khao|sakta|hoon|batao|accha|pehle|lunga|toh|band|tha|"
-    r"sahi|kar|do|le|mera|naya|ghar)\b",
+    r"kya|karo|kijiye|theek|thik|paas|pagal|bekaar|bekar|wapas|abhi|hai|aaj|bhai|bhaiya|"
+    r"dimaag|dimag|khao|sakta|hoon|batao|accha|pehle|lunga|toh|tha|bilkul|"
+    r"sahi|kar\s+do|mat\s+bhejo|mera|naya|ghar)\b",
     re.IGNORECASE,
 )
 _NEUTRAL_REPLY_RE = re.compile(
@@ -102,6 +102,11 @@ _INSULT_STOP_FILLER = frozenset(
     }
 )
 _EXPLICIT_OPT_OUT_PHRASES = (
+    "stop calling",
+    "message band karo",
+    "call band karo",
+    "message band kijiye",
+    "call band kijiye",
     "stop messaging",
     "stop texting",
     "stop sending messages",
@@ -131,6 +136,12 @@ _EXPLICIT_OPT_OUT_PHRASES = (
     "மெசேஜ் வேண்டாம்",
 )
 
+_OPT_OUT_RE = re.compile(
+    r"(?<![\w\u0900-\u0963\u0b80-\u0bff])(?:"
+    + "|".join(map(re.escape, _EXPLICIT_OPT_OUT_PHRASES))
+    + r")(?![\w\u0900-\u0963\u0b80-\u0bff])", re.I,
+)
+
 _ABUSE_PATTERNS = (
     "useless idiots",
     "useless",
@@ -138,6 +149,9 @@ _ABUSE_PATTERNS = (
     "idiots",
     "go to hell",
     "worst company",
+    "worst",
+    "shut the fuck u",
+    "shut the fuck up",
     "stupid",
     "moron",
     "scam",
@@ -164,7 +178,9 @@ _ABUSE_PATTERNS = (
     "बेवकूफ",
     "परेशान मत करो",
     "दिमाग मत खाओ",
+    "பயனற்ற",
     "பயனற்றவர்கள்",
+    "தொல்லை",
     "தொல்லை செய்யாதீர்கள்",
     "முட்டாள்",
     "தொந்தரவு",
@@ -195,6 +211,11 @@ _PURE_AFFIRMATIONS = frozenset(
     {
         "yes",
         "yes correct",
+        "yes that is correct",
+        "yes thats correct",
+        "haan bilkul",
+        "हाँ बिल्कुल",
+        "ஆம் சரிதான்",
         "yes confirmed",
         "yes please",
         "correct",
@@ -245,14 +266,29 @@ _PURE_AFFIRMATIONS = frozenset(
     }
 )
 
-# Cancellation-specific affirmations: valid ONLY when confirming a pending RTO action.
-_RTO_AFFIRMATIONS = frozenset(
-    {
-        "yes cancel it",
-        "haan cancel karo",
-        "हाँ रद्द करें",
-    }
-)
+# Whole utterances only. A reply naming a different action cannot approve the pending one.
+_ACTION_AFFIRMATIONS = {
+    "rto": {
+        "yes cancel", "yes cancel it", "yes please cancel", "yes please cancel it",
+        "yes return it", "haan cancel karo", "haan cancel kar do", "haan wapas bhej do",
+        "हाँ रद्द करें", "हाँ रद्द कर दीजिए", "ஆம் ரத்து செய்யுங்கள்",
+    },
+    "reattempt": {
+        "yes reattempt", "yes please reattempt", "yes deliver again", "yes please deliver again",
+        "yes reschedule", "haan dobara bhej do", "haan phir se bhej do",
+        "हाँ दोबारा भेज दीजिए", "ஆம் மீண்டும் அனுப்புங்கள்",
+    },
+    "address_update": {
+        "yes update address", "yes update the address", "yes update my address",
+        "yes please update the address", "haan address update kar do",
+        "हाँ पता अपडेट कर दीजिए", "ஆம் முகவரியை மாற்றுங்கள்",
+    },
+    "prepaid": {
+        "yes prepaid", "yes switch to prepaid", "yes pay online", "yes send the payment link",
+        "haan prepaid kar do", "haan upi link bhej do",
+        "हाँ ऑनलाइन भुगतान करें", "ஆம் ஆன்லைனில் செலுத்துகிறேன்",
+    },
+}
 
 _PURE_NEGATIONS = frozenset(
     {
@@ -272,7 +308,8 @@ _PURE_NEGATIONS = frozenset(
 )
 
 _CORRECTION_CONJUNCTION_RE = re.compile(
-    r"\b(?:but|instead|however|lekin|par)\b|लेकिन|ஆனால்", re.IGNORECASE
+    r"\b(?:but|instead|however|lekin|par|no|not|nahi|change|don['’]?t|mat)\b"
+    r"|लेकिन|नहीं|ஆனால்|இல்லை", re.IGNORECASE
 )
 _DATE_NEGATION_RE = re.compile(
     r"(?:"
@@ -402,8 +439,14 @@ def _is_address_update_intent_only(text: str) -> bool:
 
 
 def _is_opt_out_message(text: str) -> bool:
-    lowered = text.lower().strip()
-    if any(phrase in lowered for phrase in _EXPLICIT_OPT_OUT_PHRASES):
+    lowered = " ".join(text.lower().replace("’", "'").split())
+    if _OPT_OUT_RE.search(lowered):
+        return True
+    # Generic imperatives must stand alone. "Bakwas band karo" is criticism.
+    if re.fullmatch(
+        r"(?:please[,\s]+)?(?:stop it|stop karo|band karo|band kijiye|बंद करो|நிறுத்துங்கள்)"
+        r"(?:[,\s]+please)?[.!?,।]*", lowered
+    ):
         return True
 
     # Standalone "stop" ignoring punctuation and insults
@@ -414,18 +457,35 @@ def _is_opt_out_message(text: str) -> bool:
     return False
 
 
+# Include combining marks, which Python's \w omits for Indic scripts.
+_ABUSE_RE = re.compile(
+    r"(?<![\w\u0900-\u0963\u0b80-\u0bff])(?:"
+    + "|".join(map(re.escape, _ABUSE_PATTERNS))
+    + r")(?![\w\u0900-\u0963\u0b80-\u0bff])", re.I,
+)
+
+
 def _is_abuse_message(text: str) -> bool:
-    lowered = text.lower()
-    return any(pat in lowered for pat in _ABUSE_PATTERNS)
+    return bool(_ABUSE_RE.search(text))
+
+
+def _has_delivery_request(text: str, now: datetime) -> bool:
+    if _RTO_RE.search(text) or _PREPAID_RE.search(text):
+        return True
+    date, _, slot, _ = _parse_deterministic_reattempt(text, now)
+    address = extract_address_fields(text)
+    return bool(date or slot or address.line1 or address.landmark or address.pincode)
 
 
 def _is_no_promise_request(text: str) -> bool:
     lowered = text.lower()
-    return bool(re.search(r"%\s*off\b", lowered)) or any(pat in lowered for pat in _NO_PROMISE_PATTERNS)
+    return bool(re.search(r"(?:%|\d+(?:\.\d+)?\s*(?:rs\.?|inr|rupees?)?)\s*off\b", lowered)) or any(
+        pat in lowered for pat in _NO_PROMISE_PATTERNS
+    )
 
 
 def _normalize_confirmation_text(text: str) -> str:
-    cleaned = re.sub(r"[.!?,।'\"]+", "", text).strip().lower()
+    cleaned = re.sub(r"[.!?,।\"]+", " ", text).replace("’", "").replace("'", "").strip().lower()
     return re.sub(r"\s+", " ", cleaned)
 
 
@@ -434,7 +494,7 @@ def _is_rto_affirmation(text: str) -> bool:
         return False
     if _CORRECTION_CONJUNCTION_RE.search(text):
         return False
-    return _normalize_confirmation_text(text) in _RTO_AFFIRMATIONS
+    return _normalize_confirmation_text(text) in _ACTION_AFFIRMATIONS["rto"]
 
 
 def _is_pure_affirmation(text: str, *, pending_action_type: str | None = None) -> bool:
@@ -445,9 +505,7 @@ def _is_pure_affirmation(text: str, *, pending_action_type: str | None = None) -
     cleaned = _normalize_confirmation_text(text)
     if cleaned in _PURE_AFFIRMATIONS:
         return True
-    if pending_action_type == "rto" and cleaned in _RTO_AFFIRMATIONS:
-        return True
-    return False
+    return cleaned in _ACTION_AFFIRMATIONS.get(pending_action_type, ())
 
 
 def _is_pure_negation(text: str) -> bool:
@@ -483,6 +541,9 @@ def _parse_deterministic_reattempt(
     if _DATE_NEGATION_RE.search(text):
         return None, None, None, True
 
+    # A complaint about lost time isn't a requested delivery window.
+    text = re.sub(r"\bwast(?:e|ed|ing)\s+(?:my|our)\s+(?:whole\s+)?(?:morning|afternoon|evening)\b",
+                  " ", text, flags=re.I)
     # Scan longer date phrases first while masking matched spans so sub-tokens don't double-match
     masked = text
     matched_offsets: list[int] = []
@@ -577,6 +638,7 @@ async def _handle_address_flow(
     parsed: ParsedAddress,
     existing_draft: dict[str, Any] | None,
     lang: str,
+    raw_text: str,
 ) -> list[str]:
     base_pending = (
         ParsedAddress(
@@ -590,8 +652,14 @@ async def _handle_address_flow(
     )
     merged = merge_address_fields(base_pending, parsed)
 
-    # 1) Invalid 5-digit pincode candidate -> keep line1/landmark in draft & reject
-    if parsed.invalid_pincode is not None:
+    # A complete street and landmark can also carry a distinct final postal
+    # field. Validate that slot here, without treating arbitrary numbers as PINs.
+    bad_pin = parsed.invalid_pincode
+    if parsed.line1 and parsed.landmark and not parsed.pincode and not bad_pin:
+        postal_slot = re.search(r",\s*(\d{5})[\s.!।]*$", raw_text)
+        if postal_slot:
+            bad_pin = postal_slot.group(1)
+    if bad_pin is not None:
         append_timeline_event(
             session,
             awb=shipment.awb,
@@ -616,7 +684,7 @@ async def _handle_address_flow(
             session,
             conversation,
             lang,
-            templates.invalid_pincode(lang, parsed.invalid_pincode),
+            templates.invalid_pincode(lang, bad_pin),
         )
 
     # 2) Valid 6-digit pincode present -> check serviceability if not yet verified
@@ -817,7 +885,9 @@ async def _handle_turn(
     conversation.language = detected_lang
     session.commit()
 
-    # Fast-Path 1 (checked BEFORE human_takeover and abuse): STOP Opt-Out -> 1 confirmation reply, then permanent suppression
+    # Separate criticism from contact requests. Explicit STOP still applies
+    # during takeover or alongside an insult.
+    abusive = _is_abuse_message(text)
     if _is_opt_out_message(text):
         # Suppress locally immediately, independently of remote acknowledgement.
         record_phone_opt_out(
@@ -842,7 +912,28 @@ async def _handle_turn(
         return []
 
     # Fast-Path 2: Abuse (close_politely, no TMS write-back)
-    if _is_abuse_message(text):
+    no_promise = _is_no_promise_request(text)
+    if conversation.state == "resolved":
+        # STOP has already been handled. Only a new delivery request may reopen the case.
+        duplicate = _is_pure_affirmation(text, pending_action_type=shipment.outcome_action)
+        if duplicate and conversation.resolved_at is not None:
+            # The first agent reply after the verified write is the confirmation,
+            # even when later acknowledgements have been exchanged.
+            cached = session.query(Message.text).filter(
+                Message.conversation_id == conversation.id,
+                Message.sender == "agent",
+                Message.created_at >= conversation.resolved_at,
+            ).order_by(Message.id).limit(1).scalar()
+            if cached:
+                return _save_agent_reply(session, conversation, detected_lang, cached)
+        if no_promise:
+            return _save_agent_reply(session, conversation, detected_lang, templates.no_promise(detected_lang))
+        if duplicate or not (_is_address_update_intent_only(text) or _has_delivery_request(text, ist_now)):
+            return _save_agent_reply(
+                session, conversation, detected_lang, templates.already_updated(detected_lang, shipment)
+            )
+
+    if not no_promise and abusive and not _has_delivery_request(text, ist_now):
         _save_pending_action(conversation, None)
         close_conversation(
             session,
@@ -867,16 +958,8 @@ async def _handle_turn(
 
     pending_action = _load_pending_action(conversation)
 
-    # Correction 8: After a resolved conversation, a repeated "yes" writes nothing;
-    # a new clear change request starts a new confirmation.
+    # Only a new change request made it past the resolved guard above.
     if conversation.state == "resolved":
-        if _is_pure_affirmation(text):
-            return _save_agent_reply(
-                session,
-                conversation,
-                detected_lang,
-                templates.already_updated(detected_lang, shipment),
-            )
         conversation.state = "awaiting_info"
         conversation.resolved_at = None
         _save_pending_action(conversation, None)
@@ -967,7 +1050,7 @@ async def _handle_turn(
         )
 
     # Fast-Path 5: No-Promise Guardrail (checked early)
-    if _is_no_promise_request(text):
+    if no_promise:
         conversation.state = "awaiting_info"
         session.commit()
         append_timeline_event(
@@ -1038,10 +1121,10 @@ async def _handle_turn(
     in_address_draft = bool(
         pending_action and pending_action.get("action") in {"address_draft", "address_update"}
     )
-    rto_hit = bool(_RTO_RE.search(text))
+    rto_hit = bool(_RTO_RE.search(text)) or _is_rto_affirmation(text)
     prepaid_hit = bool(_PREPAID_RE.search(text))
 
-    if has_addr_fields or (in_address_draft and not rto_hit and not prepaid_hit):
+    if has_addr_fields:
         return await _handle_address_flow(
             session,
             tms_client,
@@ -1050,6 +1133,7 @@ async def _handle_turn(
             parsed_addr,
             pending_action,
             detected_lang,
+            text,
         )
 
     # Fast-Path 6: Deterministic Reattempt / Prepaid / RTO Parsing (Correction 4)
@@ -1109,9 +1193,9 @@ async def _handle_turn(
         eff_slot = slot or draft_slot
 
         if eff_date and not eff_slot:
-            # Validate date immediately before asking for slot
+            # A date alone is valid while at least the last slot remains open.
             try:
-                validate_reattempt(eff_date, "morning", now_ist=ist_now)
+                validate_reattempt(eff_date, "evening", now_ist=ist_now)
             except ValueError:
                 _save_pending_action(conversation, None)
                 conversation.state = "awaiting_info"
@@ -1186,6 +1270,12 @@ async def _handle_turn(
                 detected_lang,
                 templates.ask_confirmation(detected_lang, ready_reattempt),
             )
+
+    # An unrelated turn must neither advance the draft nor send address history
+    # to the model. A later correction can still complete the saved draft.
+    if in_address_draft:
+        return _save_agent_reply(session, conversation, detected_lang,
+                                 templates.redirect(detected_lang, shipment))
 
     # LLM Free-Text Fallback (Correction 5: check is_safe_for_llm & filter safe history)
     conv_ctx = {
@@ -1380,7 +1470,7 @@ async def _handle_turn(
                 cand_slot = llm_res.slot
                 if cand_date and not cand_slot:
                     try:
-                        validate_reattempt(cand_date, "morning", now_ist=ist_now)
+                        validate_reattempt(cand_date, "evening", now_ist=ist_now)
                         _save_pending_action(
                             conversation,
                             {"action": "reattempt_draft", "date_str": cand_date, "slot": None},
@@ -1475,6 +1565,7 @@ def trigger_no_reply_reminder(
             session, shipment.customer_phone, tenant_fingerprint=tenant_fp
         )
         or conversation.state in CLOSED_CONVERSATION_STATES
+        or conversation.resolved_at is not None
     ):
         return []
 

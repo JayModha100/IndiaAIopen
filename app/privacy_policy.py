@@ -21,7 +21,8 @@ class LLMPayload:
 # real numbering plans, while a redactor must also hide test and mistyped numbers.
 _PHONE = re.compile(r"(?<!\d)\+?(?:[\s()./-]*\d){7,}(?!\d)")
 _LOCATION = re.compile(
-    r"\b(?:street|gate|hospital|school|temple|bank|market|park|chawl|mohalla|pillar|"
+    r"\b(?:street|gate|hospital|school|temple|bank|market|bazar|park|chawl|mohalla|pillar|"
+    r"front\s+door|back\s+door|main\s+entrance|side\s+entrance|"
     r"metro|bakery|cottage|villa|residency|heights|palace|complex|plaza|square|"
     r"junction|avenue|boulevard|station|mandir|masjid|church|bridge|chowk|"
     r"basement|office|bungalow|enclave|corner|adjacent|across from|turn left|"

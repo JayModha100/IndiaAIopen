@@ -52,6 +52,8 @@ class Settings:
     app_timezone: str
     enable_poller: bool = False
     poll_interval_seconds: int = 120
+    enable_reminder_sweep: bool = False
+    reminder_sweep_interval_seconds: int = 1800
     reminder_after_minutes: int = 30
     escalate_after_minutes: int = 60
     outreach_batch_size: int = 25
@@ -119,6 +121,12 @@ def load_settings() -> Settings:
         enable_poller=_parse_bool(os.getenv("ENABLE_POLLER"), default=False),
         poll_interval_seconds=_parse_int(
             os.getenv("POLL_INTERVAL_SECONDS"), 120, minimum=5
+        ),
+        enable_reminder_sweep=_parse_bool(
+            os.getenv("ENABLE_REMINDER_SWEEP"), default=False
+        ),
+        reminder_sweep_interval_seconds=_parse_int(
+            os.getenv("REMINDER_SWEEP_INTERVAL_SECONDS"), 1800, minimum=5
         ),
         reminder_after_minutes=_parse_int(
             os.getenv("REMINDER_AFTER_MINUTES"), 30, minimum=1

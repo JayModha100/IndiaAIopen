@@ -110,9 +110,33 @@ async def _poller_loop(fastapi_app: FastAPI) -> None:
         await asyncio.sleep(runtime_settings.poll_interval_seconds)
 
 
+async def _reminder_sweep_loop(fastapi_app: FastAPI) -> None:
+    """Periodic reminder sweep and eval-key purge, independent of TMS polling (0 TMS calls)."""
+    while True:
+        runtime_settings = (
+            getattr(fastapi_app.state, "settings_override", None)
+            or config_module.settings
+        )
+        session_factory = (
+            getattr(fastapi_app.state, "session_factory", None) or SessionLocal
+        )
+        if not runtime_settings.enable_reminder_sweep or not runtime_settings.tms_api_key:
+            await asyncio.sleep(runtime_settings.reminder_sweep_interval_seconds)
+            continue
+
+        try:
+            await asyncio.to_thread(_run_sweep_sync, session_factory, runtime_settings)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Background reminder sweep failed: %s", type(exc).__name__)
+
+        await asyncio.sleep(runtime_settings.reminder_sweep_interval_seconds)
+
+
 @asynccontextmanager
 async def lifespan(fastapi_app: FastAPI):
-    """Initialize DB schema, optionally start background poller, and clean up on exit."""
+    """Initialize DB schema, optionally start poller/reminder loops, and clean up on exit."""
     init_db()
     runtime_settings = (
         getattr(fastapi_app.state, "settings_override", None) or config_module.settings
@@ -120,14 +144,18 @@ async def lifespan(fastapi_app: FastAPI):
     poller_task: asyncio.Task[None] | None = None
     if runtime_settings.enable_poller and runtime_settings.tms_api_key:
         poller_task = asyncio.create_task(_poller_loop(fastapi_app))
+    reminder_task: asyncio.Task[None] | None = None
+    if runtime_settings.enable_reminder_sweep and runtime_settings.tms_api_key:
+        reminder_task = asyncio.create_task(_reminder_sweep_loop(fastapi_app))
 
     try:
         yield
     finally:
-        if poller_task is not None:
-            poller_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await poller_task
+        for bg_task in (poller_task, reminder_task):
+            if bg_task is not None:
+                bg_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await bg_task
         manual_poll_task = getattr(fastapi_app.state, "ops_poll_task", None)
         if manual_poll_task is not None and not manual_poll_task.done():
             manual_poll_task.cancel()

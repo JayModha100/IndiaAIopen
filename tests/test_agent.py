@@ -2,7 +2,7 @@
 
 import asyncio
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -33,6 +33,108 @@ from app.tms_client import TMSClient
 
 IST = ZoneInfo("Asia/Kolkata")
 MONDAY_NOW = datetime(2026, 12, 21, 10, 0, tzinfo=IST)
+
+
+def test_discount_and_unrelated_turns_do_not_start_or_advance_address(tmp_path):
+    from app import reply_templates as templates
+    factory, engine = _setup(tmp_path)
+    posts = []
+
+    async def run():
+        async with _mock_tms(factory, post_log=posts) as tms:
+            with factory() as session:
+                ship = upsert_shipment_from_ndr(session, _ndr("DRAFT1", reason_code="ADDRESS_ISSUE"))
+                conv = create_conversation(session, ship.awb)
+
+                async def turn(text):
+                    replies = await handle_customer_message(
+                        session, tms, None, conv.id, text, now_ist=MONDAY_NOW
+                    )
+                    session.refresh(conv)
+                    assert not posts and len(replies) == 1
+                    return replies[0]
+
+                for text in ("give me 100 rs off then I'll take it", "useless courier, ₹100 off please"):
+                    reply = await turn(text)
+                    assert reply == templates.no_promise(conv.language)
+                    assert not conv.pending_action_json
+                events = get_shipment_timeline(session, ship.awb)
+                assert sum(e.event_type == "no_promise_triggered" for e in events) == 2
+                assert not any(e.event_type == "address_parsed" for e in events)
+
+                await turn("Flat 302, Sector 21, near SBI ATM")
+                draft = conv.pending_action_json
+                assert json.loads(draft)["action"] == "address_draft"
+                for text in ("kya order hai bhai?", "thank you"):
+                    reply = await turn(text)
+                    assert reply == templates.redirect(conv.language, ship)
+                    assert conv.pending_action_json == draft
+                await turn("Sorry, 411021 hai")
+                assert conv.state == "awaiting_confirmation"
+                assert json.loads(conv.pending_action_json)["action"] == "address_update"
+
+    try:
+        asyncio.run(run())
+    finally:
+        engine.dispose()
+
+
+def test_service_frustration_vs_delivery_request(tmp_path):
+    from app.agent import _is_abuse_message
+    factory, engine = _setup(tmp_path)
+    posts = []
+    cases = [
+        ("useless courier, deliver tomorrow evening", "evening"),
+        ("bekar service, kal subah bhej do", "morning"),
+        ("बेकार सर्विस है, कल शाम को भेज दीजिए", "evening"),
+        ("பயனற்ற சேவை, நாளை மாலை அனுப்புங்கள்", "evening"),
+        ("You people are useless idiots, stop wasting my time", None),
+        ("Stop wasting my afternoon, you useless idiots!", None),
+        ("Useless courier, you wasted my afternoon, deliver tomorrow evening", "evening"),
+        ("Pagal ho kya...", None),
+        ("SHUT THE FUCK U", None),
+        ("ullu", None),
+        ("worst service", None),
+        ("தொல்லை", None),
+        ("तुम लोग बेकार हो, परेशान मत करो।", None),
+        ("நீங்கள் பயனற்றவர்கள், தொல்லை செய்யாதீர்கள்.", None),
+        ("Akhara Bazar, Kullu 175101", "address_draft"),
+        ("useless courier, I can pay online via UPI", "prepaid"),
+        ("bekar service, cancel order 12345", "rto"),
+    ]
+
+    async def run():
+        async with _mock_tms(factory, post_log=posts) as tms:
+            for index, (text, expected) in enumerate(cases):
+                assert _is_abuse_message(text) == (expected != "address_draft"), text
+                with factory() as session:
+                    awb = f"INTENT{index}"
+                    upsert_shipment_from_ndr(session, _ndr(awb, phone=f"90000001{index:02d}"))
+                    conv = create_conversation(session, awb)
+                    reply = await handle_customer_message(
+                        session, tms, None, conv.id, text, now_ist=MONDAY_NOW
+                    )
+                    session.refresh(conv)
+                    assert reply and not conv.opted_out and not posts, text
+                    if expected is None:
+                        assert conv.state == "closed_abusive", text
+                        continue
+                    pending = json.loads(conv.pending_action_json or "{}")
+                    if expected == "address_draft":
+                        assert pending.get("action") == expected and pending["pincode"] == "175101"
+                        assert pending["line1"] == "Akhara Bazar, Kullu"
+                        continue
+                    assert conv.state == "awaiting_confirmation", text
+                    if expected in ("morning", "evening"):
+                        assert pending["action"] == "reattempt" and pending["slot"] == expected
+                        assert pending["date_str"] == "2026-12-22"
+                    else:
+                        assert pending["action"] == expected
+
+    try:
+        asyncio.run(run())
+    finally:
+        engine.dispose()
 
 
 def _setup(tmp_path: Path):
@@ -102,6 +204,135 @@ def _mock_tms(
         sleep_fn=no_sleep,
         jitter_fn=lambda _: 0.0,
     )
+
+
+def test_natural_confirmations_are_action_specific(tmp_path):
+    from app.agent import _is_pure_affirmation
+
+    for phrase in ("yes that's correct", "yes correct", "haan bilkul", "haan theek hai",
+                   "हाँ बिल्कुल", "ஆம் சரிதான்"):
+        assert _is_pure_affirmation(phrase), phrase
+    examples = {
+        "rto": ("haan wapas bhej do", "हाँ रद्द कर दीजिए", "ஆம் ரத்து செய்யுங்கள்"),
+        "reattempt": ("haan dobara bhej do", "हाँ दोबारा भेज दीजिए", "ஆம் மீண்டும் அனுப்புங்கள்"),
+        "address_update": ("haan address update kar do", "हाँ पता अपडेट कर दीजिए", "ஆம் முகவரியை மாற்றுங்கள்"),
+        "prepaid": ("haan prepaid kar do", "हाँ ऑनलाइन भुगतान करें", "ஆம் ஆன்லைனில் செலுத்துகிறேன்"),
+    }
+    for action, phrases in examples.items():
+        for phrase in phrases:
+            for pending in examples:
+                assert _is_pure_affirmation(phrase, pending_action_type=pending) == (pending == action), phrase
+
+    factory, engine = _setup(tmp_path)
+    posts = []
+    cases = [
+        ("cancel order", "yes cancel", "rto"),
+        ("cancel order", "haan cancel kar do", "rto"),
+        ("cancel order", "yes please cancel", "rto"),
+        ("tomorrow morning", "yes that is correct", "reattempt"),
+        ("tomorrow morning", "yes deliver again", "reattempt"),
+        ("Flat 302, Sector 21, near SBI ATM, pin 411021", "yes update my address", "address"),
+        ("pay online", "yes switch to prepaid", "payment-mode"),
+        ("tomorrow morning", "yes, but change to evening", None),
+        ("tomorrow morning", "yes cancel", None),
+        ("cancel order", "yes don't cancel", None),
+        ("cancel order", "haan cancel mat karo", None),
+        ("cancel order", "no, yes cancel", None),
+        ("cancel order", "haan nahi cancel", None),
+        ("cancel order", "yes deliver again instead", None),
+    ]
+
+    async def run():
+        async with _mock_tms(factory, post_log=posts) as tms:
+            for i, (request, answer, path) in enumerate(cases):
+                with factory() as s:
+                    awb = f"CONFIRM{i}"
+                    upsert_shipment_from_ndr(s, _ndr(awb, phone=f"90000101{i:02d}"))
+                    c = create_conversation(s, awb)
+                    posts.clear()
+                    await handle_customer_message(s, tms, None, c.id, request, now_ist=MONDAY_NOW)
+                    s.refresh(c)
+                    assert not posts and c.state == "awaiting_confirmation", request
+                    await handle_customer_message(s, tms, None, c.id, answer, now_ist=MONDAY_NOW)
+                    s.refresh(c)
+                    assert [url for url, _ in posts] == ([f"/v1/shipments/{awb}/{path}"] if path else []), answer
+                    if path:
+                        assert c.state == "resolved", answer
+                    if not path and answer == "yes cancel":
+                        assert c.state == "awaiting_confirmation"
+                        assert json.loads(c.pending_action_json)["action"] == "rto"
+    try:
+        asyncio.run(run())
+    finally:
+        engine.dispose()
+
+
+def test_natural_opt_out_and_phone_off(tmp_path):
+    from app.agent import _is_opt_out_message
+
+    for text in ("stop", "stop calling", "stop messaging", "stop messaging me", "stop texting",
+                 "unsubscribe", "bhejna band karo", "message band karo", "call band karo",
+                 "band kijiye", "बंद करो", "मैसेज बंद करो", "நிறுத்துங்கள்"):
+        assert _is_opt_out_message(text), text
+    for text in ("band", "phone band tha", "stop wasting my time", "stop items", "unsubscribed",
+                 "Bekaar stupid service hai, bakwas band karo", "तुम लोग बेकार हो, बकवास बंद करो"):
+        assert not _is_opt_out_message(text), text
+    factory, engine = _setup(tmp_path)
+    posts = []
+
+    async def run():
+        async with _mock_tms(factory, post_log=posts) as tms:
+            for i, text in enumerate(("stop karo", "stop it", "stop calling me", "band karo",
+                                      "मैसेज बंद करो", "நிறுத்துங்கள்")):
+                awb, phone = f"OPT{i}", f"90000102{i:02d}"
+                with factory() as s:
+                    upsert_shipment_from_ndr(s, _ndr(awb, phone=phone))
+                    c = create_conversation(s, awb)
+                    posts.clear()
+                    reply = await handle_customer_message(s, tms, None, c.id, text, now_ist=MONDAY_NOW)
+                    assert len(reply) == 1, text
+                    cid = c.id
+                with factory() as s:
+                    assert is_phone_opted_out(s, phone) and s.get(Conversation, cid).opted_out, text
+                    assert await handle_customer_message(s, tms, None, cid, "hello", now_ist=MONDAY_NOW) == []
+                    assert [url for url, _ in posts] == [f"/v1/shipments/{awb}/opt-out"]
+            with factory() as s:
+                posts.clear()
+                upsert_shipment_from_ndr(s, _ndr("PHONEOFF"))
+                c = create_conversation(s, "PHONEOFF")
+                await handle_customer_message(s, tms, None, c.id,
+                                              "Sorry phone band tha. kal dopahar ko bhej do", now_ist=MONDAY_NOW)
+                s.refresh(c)
+                assert not posts and not c.opted_out and c.state == "awaiting_confirmation"
+                assert json.loads(c.pending_action_json)["action"] == "reattempt"
+    try:
+        asyncio.run(run())
+    finally:
+        engine.dispose()
+
+
+def test_english_do_and_hinglish_phrases(tmp_path):
+    for text in ("UPI link bhej do", "Discount do toh le lunga", "haan cancel kar do", "kar do",
+                 "band karo", "bhai", "kijiye"):
+        assert detect_language(text) == "hinglish", text
+    factory, engine = _setup(tmp_path)
+    posts = []
+
+    async def run():
+        async with _mock_tms(factory, post_log=posts) as tms:
+            for i, (text, prefix) in enumerate((("do it tomorrow evening", "Please confirm"),
+                                                ("What do you mean?", "I can help only"))):
+                assert detect_language(text, "hinglish") == "en"
+                with factory() as s:
+                    awb = f"ENGLISH{i}"
+                    upsert_shipment_from_ndr(s, _ndr(awb))
+                    c = create_conversation(s, awb, language="hinglish")
+                    reply = await handle_customer_message(s, tms, None, c.id, text, now_ist=MONDAY_NOW)
+                    assert not posts and reply[0].startswith(prefix), reply
+    try:
+        asyncio.run(run())
+    finally:
+        engine.dispose()
 
 
 def test_openers_and_neutral_reply_language_persistence(tmp_path: Path) -> None:
@@ -208,6 +439,72 @@ def test_reattempt_confirmation_before_write_and_corrections(tmp_path: Path) -> 
         asyncio.run(run())
     finally:
         eng.dispose()
+
+
+def test_resolved_followups_and_stop(tmp_path):
+    from app.poller import sweep_no_reply_reminders
+
+    factory, engine = _setup(tmp_path)
+    posts = []
+
+    async def run():
+        async with _mock_tms(factory, post_log=posts) as tms:
+            with factory() as s:
+                upsert_shipment_from_ndr(s, _ndr("DONE"))
+                c = create_conversation(s, "DONE", channel="web_chat")
+
+                async def turn(text):
+                    replies = await handle_customer_message(s, tms, None, c.id, text, now_ist=MONDAY_NOW)
+                    s.refresh(c)
+                    return replies
+
+                await turn("tomorrow evening")
+                confirmation = await turn("Yes")
+                stamp = c.resolved_at
+                assert c.state == "resolved" and stamp and len(posts) == 1
+                for text in ("thank you", "ok thanks", "thanks", "ok", "dhanyawad",
+                             "shukriya", "நன்றி", "What do you mean?"):
+                    assert await turn(text)
+                    assert c.state == "resolved" and c.resolved_at == stamp, text
+                    assert len(posts) == 1
+                later = datetime.now(timezone.utc) + timedelta(days=1)
+                assert sweep_no_reply_reminders(s, later, tenant_api_key="") == {
+                    "reminded": 0, "escalated": 0
+                }
+                assert await turn("Yes") == confirmation
+                assert c.state == "resolved" and c.resolved_at == stamp and len(posts) == 1
+                assert await turn("STOP")
+                assert c.opted_out and [p[0] for p in posts] == [
+                    "/v1/shipments/DONE/reattempt", "/v1/shipments/DONE/opt-out"
+                ]
+                assert await turn("hello") == [] and len(posts) == 2
+    try:
+        asyncio.run(run())
+    finally:
+        engine.dispose()
+
+
+def test_today_without_slot_and_cutoff_at_confirmation(tmp_path):
+    factory, engine = _setup(tmp_path)
+    posts = []
+
+    async def run():
+        async with _mock_tms(factory, post_log=posts) as tms:
+            with factory() as s:
+                upsert_shipment_from_ndr(s, _ndr("LATE"))
+                c = create_conversation(s, "LATE")
+                for text, hour in (("today", 14), ("evening", 19), ("Yes", 20)):
+                    await handle_customer_message(s, tms, None, c.id, text, now_ist=MONDAY_NOW.replace(hour=hour))
+                    s.refresh(c)
+                    if hour == 14:
+                        assert json.loads(c.pending_action_json)["date_str"] == "2026-12-21"
+                    if hour == 19:
+                        assert c.state == "awaiting_confirmation"
+                assert not posts and not c.pending_action_json and c.state == "awaiting_info"
+    try:
+        asyncio.run(run())
+    finally:
+        engine.dispose()
 
 
 def test_sunday_rejection_and_confirmation_revalidation(tmp_path: Path) -> None:

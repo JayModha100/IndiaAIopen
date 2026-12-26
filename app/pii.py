@@ -14,20 +14,28 @@ _PHONE_RE = re.compile(
 
 # Pincode keyword patterns across English, Hinglish, Hindi, Tamil
 _PINCODE_KW_RE = re.compile(
-    r"(?:pin\s*code|pincode|pin|पिन\s*कोड|पिनकोड|பின்\s*கோடு|பின்கோடு)"
-    r"\s*[:=\-]?\s*(\d{4,8})(?!\d)",
+    r"(?<!\w)(?:pin\s*code|pin|postal(?:\s*code)?|zip(?:\s*code)?|पिन(?:\s*कोड)?|பின்\s*கோடு)"
+    r"\s*[:=\-]?\s*(\d{4,})(?!\d)",
     re.IGNORECASE,
 )
 _VALID_PINCODE_RE = re.compile(r"(?<!\d)([1-9]\d{5})(?!\d)")
-_STANDALONE_5D_RE = re.compile(
+_STANDALONE_PIN_RE = re.compile(
     r"^(?:sorry[\s,!]*|it\s+is[\s,]*|माफ़\s+कीजिए[\s,!]*|माफ\s+कीजिए[\s,!]*|மன்னிக்கவும்[\s,!]*)*"
-    r"(\d{5})(?:\s*(?:hai|है|ஆகும்))?[\s.!।]*$",
+    r"(\d{4,})(?:\s*(?:hai|है|ஆகும்))?[\s.!।]*$",
     re.IGNORECASE,
 )
-_TRAILING_5D_RE = re.compile(r"(?:^|[\s,;:])(\d{5})(?:\s*(?:hai|है|ஆகும்))?[\s.!।]*$", re.IGNORECASE)
-_HOUSE_NUM_PREFIX_RE = re.compile(
-    r"(?:flat|house|h\.?\s*no\.?|plot|sector|lane|cross|block|phase|floor|gali|street|ward|no\.?|#)\s*$",
-    re.IGNORECASE,
+_PRICE_RE = re.compile(r"₹|\b(?:discount|refund|cashback|inr|rs|rupees?|off|upi)\b|\d\s*(?:rs|inr|%)", re.I)
+_REFERENCE_RE = re.compile(
+    r"(?:\b(?:order|awb|id|ref(?:erence)?|rs|inr)(?:\s*(?:no|number|id))?|[#₹])[\s.:#-]*\d+",
+    re.I,
+)
+_SCHEDULE_RE = re.compile(
+    r"(?<![a-z])(?:[ap]\.?m\.?|january|february|march|april|may|june|july|august|"
+    r"september|october|november|december|morning|afternoon|evening|subah|dopahar|"
+    r"shaam|sham|today|tomorrow|kal|parso|aaj|slot)(?![a-z])"
+    r"|\b(?:after|before)\s+\d{1,2}\b"
+    r"|बजे|तारीख|कल|आज|सुबह|शाम|ம்\s*தேதி|நாளை|காலை|மாலை|மணி|\d{1,2}:\d{2}",
+    re.I,
 )
 
 # Lead-in sentences / phrases to strip before extracting line1
@@ -67,7 +75,8 @@ _ADDR_STRUCT_RE = re.compile(
     r"(?:"
     r"\b(?:flat|house|h\.?\s*no|plot|street|st\.?|sector|colony|nagar|lane|cross|block|phase|"
     r"floor|apt|apartment|apartments|building|tower|society|enclave|vihar|road|rd\.?|marg|"
-    r"gali|chowk|layout|extension|extn|park|residency|heights|villa|kunj|bagh)\b"
+    r"gali|chowk|layout|extension|extn|park|residency|heights|villa|kunj|bagh|door\s+(?:no|\d+)|bazar|mohalla)\b"
+    r"|\b\d+(?:st|nd|rd|th)?\s+main\b"
     r"|\b[a-zA-Z]-\d+\b"
     r"|\b\d{1,4}/[a-zA-Z0-9]+\b"
     r"|मकान|फ्लैट|प्लॉट|गली|सड़क|सेक्टर|कॉलोनी|नगर|लेन"
@@ -155,7 +164,7 @@ def _strip_leadins(text: str) -> str:
 def _extract_pincode(text: str) -> tuple[str | None, str | None, str]:
     """Extract (valid_pincode, invalid_pincode, text_without_pincode_tokens)."""
     # Mask phone numbers first so phone digits are never mistaken for pincodes
-    scrubbed_for_pin = _PHONE_RE.sub(" [PHONE_MASK] ", text)
+    scrubbed_for_pin = _REFERENCE_RE.sub(" [REF] ", _PHONE_RE.sub(" [PHONE_MASK] ", text))
 
     # 1) Explicit pincode keyword match
     kw_match = _PINCODE_KW_RE.search(scrubbed_for_pin)
@@ -167,7 +176,7 @@ def _extract_pincode(text: str) -> tuple[str | None, str | None, str]:
         remaining = remaining.replace(" [PHONE_MASK] ", "")
         if re.fullmatch(r"[1-9]\d{5}", digits):
             return digits, None, remaining
-        return None, digits, remaining
+        return None, digits if len(digits) != 6 else None, remaining
 
     # 2) Shape-based 6-digit Indian pincode without keyword
     six_match = _VALID_PINCODE_RE.search(scrubbed_for_pin)
@@ -179,25 +188,11 @@ def _extract_pincode(text: str) -> tuple[str | None, str | None, str]:
         remaining = remaining.replace(" [PHONE_MASK] ", "")
         return digits, None, remaining
 
-    # 3) Standalone 5-digit candidate (e.g. "41102", "Sorry, 41102 hai")
-    standalone_5d = _STANDALONE_5D_RE.match(scrubbed_for_pin.strip())
-    if standalone_5d:
-        digits = standalone_5d.group(1)
-        remaining = scrubbed_for_pin.replace(digits, " ", 1).replace(" [PHONE_MASK] ", "")
-        return None, digits, remaining
-
-    # 4) Trailing 5-digit candidate in address context (unless preceded by house/sector cue)
-    trailing_5d = _TRAILING_5D_RE.search(scrubbed_for_pin)
-    if trailing_5d:
-        prefix = scrubbed_for_pin[: trailing_5d.start()]
-        if not _HOUSE_NUM_PREFIX_RE.search(prefix):
-            digits = trailing_5d.group(1)
-            remaining = (
-                scrubbed_for_pin[: trailing_5d.start()]
-                + " "
-                + scrubbed_for_pin[trailing_5d.end() :]
-            ).replace(" [PHONE_MASK] ", "")
-            return None, digits, remaining
+    # A bare correction may include an apology or trailing copula.
+    correction = _STANDALONE_PIN_RE.fullmatch(scrubbed_for_pin.strip())
+    if correction:
+        digits = correction.group(1)
+        return None, digits if len(digits) != 6 else None, ""
 
     return None, None, text
 
@@ -241,7 +236,7 @@ def _extract_landmark(text: str) -> tuple[str | None, str]:
     return None, text
 
 
-def _is_confident_line1(candidate: str) -> bool:
+def _is_confident_line1(candidate: str, *, pin_context: bool = False) -> bool:
     """Return True only when candidate looks like an actual street/house address line."""
     if not candidate or _FILLER_ONLY_RE.fullmatch(candidate):
         return False
@@ -249,17 +244,15 @@ def _is_confident_line1(candidate: str) -> bool:
         return False
     if _ADDR_STRUCT_RE.search(candidate):
         return True
+    if _REFERENCE_RE.search(candidate) or (
+        not pin_context and (_SCHEDULE_RE.search(candidate) or _PRICE_RE.search(candidate))
+    ):
+        return False
     # Numeric street/house number (excluding ISO dates and percentages) without delivery-slot prose
     scrubbed = re.sub(r"\b\d{4}-\d{2}-\d{2}\b|\b\d+%", "", candidate)
     has_house_num = bool(re.search(r"\b\d{1,4}[a-zA-Z]?\b", scrubbed))
     words = [w for w in re.split(r"[\s,]+", candidate) if w]
-    if has_house_num and len(words) >= 2 and not re.search(
-        r"\b(?:morning|afternoon|evening|subah|dopahar|shaam|sham|today|tomorrow|kal|parso|discount|refund|upi)\b",
-        candidate,
-        re.IGNORECASE,
-    ):
-        return True
-    return False
+    return has_house_num and len(words) >= 2
 
 
 def extract_address_fields(text: str) -> ParsedAddress:
@@ -270,6 +263,9 @@ def extract_address_fields(text: str) -> ParsedAddress:
     pincode, invalid_pincode, remainder = _extract_pincode(text)
     remainder = _strip_leadins(remainder)
     landmark, remainder = _extract_landmark(remainder)
+    # Do not include a detached numeric suffix in the street or infer a PIN from it.
+    if landmark and _ADDR_STRUCT_RE.search(remainder):
+        remainder = re.sub(r"[\s,;]+\d{5}[\s.!।]*$", "", remainder)
     remainder = _strip_leadins(remainder)
 
     # Remove trailing copula / punctuation leftover after stripping pincode/landmark
@@ -278,7 +274,8 @@ def extract_address_fields(text: str) -> ParsedAddress:
 
     # If lead-ins were chained with commas (e.g., "Sorry, it is ..."), strip again
     stripped_again = _clean_segment(_strip_leadins(candidate_line1))
-    line1 = stripped_again if _is_confident_line1(stripped_again) else None
+    pin_context = bool(_PINCODE_KW_RE.search(text) or (pincode and "," in text))
+    line1 = stripped_again if _is_confident_line1(stripped_again, pin_context=pin_context) else None
 
     return ParsedAddress(
         line1=line1,

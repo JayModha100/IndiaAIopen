@@ -58,13 +58,32 @@ def test_extract_address_fields_four_languages_combined() -> None:
     assert ta.pincode == "600020"
 
 
+@pytest.mark.parametrize("text", [
+    "come after 6 pm", "deliver on 28 December", "5 बजे के बाद आना", "28 ம் தேதி வாருங்கள்",
+    "cancel order 12345", "order no. 123456", "AWB 12345", "id 1234", "ref 12345",
+    "#12345", "Rs. 12345", "₹123456", "give me 100 rs off then I'll take it",
+    "100 rupees discount", "give me ₹100 off", "AWB12345", "cancel order no 12345",
+])
+def test_non_address_numbers(text):
+    assert extract_address_fields(text) == ParsedAddress()
+
+
+def test_postal_context_and_terse_address():
+    for cue in ("pin", "pin code", "postal", "zip", "पिन", "பின்கோடு"):
+        for digits in ("4110", "41102", "1234567"):
+            assert extract_address_fields(f"{cue} {digits}").invalid_pincode == digits
+    assert extract_address_fields("Akhara Bazar, Kullu 175101") == ParsedAddress(
+        "Akhara Bazar, Kullu", None, "175101", None
+    )
+
+
 def test_extract_address_fields_malformed_5_digit_pincodes() -> None:
     for bad_msg, expected in [
         ("Flat 302, Sector 21, pincode 41102", "41102"),
         ("House 14, Kamaraj Nagar, pin 64101", "64101"),
         ("पता गलत है। Plot 9, Lane 4, पिनकोड 80001", "80001"),
         ("Sorry, 41102 hai", "41102"),
-        ("Flat 302 Sector 21 near SBI ATM 41102", "41102"),
+        ("41102", "41102"),
     ]:
         parsed = extract_address_fields(bad_msg)
         assert parsed.pincode is None
@@ -166,7 +185,7 @@ _HANDWRITTEN_VARIANTS: list[tuple[str, tuple[str | None, str | None, str | None,
     ),
     (
         "Flat 302 Sector 21 near SBI ATM 41102",
-        ("Flat 302 Sector 21", "SBI ATM", None, "41102"),
+        ("Flat 302 Sector 21", "SBI ATM", None, None),
     ),
 ]
 

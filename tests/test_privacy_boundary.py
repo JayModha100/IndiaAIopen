@@ -18,6 +18,18 @@ from app.state_store import (
 )
 
 
+@pytest.mark.parametrize("text", [
+    "come after 6 pm", "deliver on 28 December", "5 बजे के बाद आना", "28 ம் தேதி வாருங்கள்",
+    "give me 100 rs off then I'll take it",
+])
+def test_schedule_or_discount_without_location(text):
+    assert prepare_llm_payload(text).allow_llm
+    address = "deliver near the blue gate behind Apollo hospital"
+    assert prepare_llm_payload(address).block_reason == "address"
+    assert prepare_llm_payload(text + ", " + address).block_reason == "address"
+    assert prepare_llm_payload(text + ", leave it by the side entrance").block_reason == "address"
+
+
 PHONES = (
     "call me at nine eight seven six five four three two one zero",
     "double nine oh one two three",
