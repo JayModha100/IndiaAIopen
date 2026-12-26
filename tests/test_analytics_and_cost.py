@@ -312,8 +312,10 @@ def test_deterministic_zero_cost_and_llm_usage_and_failure_persistence(tmp_path:
                 )
                 c_det = create_conversation(s, "DET001", channel="web_chat", language="en")
                 add_message(s, c_det.id, "agent", "Opener")
-                await handle_customer_message(s, tms, llm, c_det.id, "tomorrow morning")
-                await handle_customer_message(s, tms, llm, c_det.id, "Yes")
+                # Keep tomorrow serviceable even when the test runs on a Saturday.
+                monday = datetime(2026, 12, 21, 11, tzinfo=ZoneInfo("Asia/Kolkata"))
+                await handle_customer_message(s, tms, llm, c_det.id, "tomorrow morning", now_ist=monday)
+                await handle_customer_message(s, tms, llm, c_det.id, "Yes", now_ist=monday)
                 assert s.query(LlmUsageEvent).count() == 0
                 assert s.query(LlmFailureEvent).count() == 0
 

@@ -21,7 +21,7 @@ Use sandbox data only. Allow time for a cold start. The console uses HTTP Basic 
 | `DLV0A67100893` | STOP acknowledgement, disabled composer and suppressed follow-up |
 | `DLV0A67100858` | Hindi free-text question, `llm_used` event and clarification without a write |
 
-The public form can return **409** when the sandbox reuses an opted-out phone. The six examples above used distinct open sandbox shipments through authenticated `POST /api/chat/start` with an AWB. Use the existing threads to review them without overriding consent. Public starts without an AWB are rate-limited. Treat conversation links as private.
+Try [the simulator](https://indiaaiopen.onrender.com/chat) with **Missed delivery** and **हिन्दी**. Start a chat and tap the suggested question to try free-text classification. The chat shows the model and token count when usage is recorded. Use fictional details only. Each new trial has a separate sandbox tenant, so STOP remains in effect for that trial without affecting other trials or the six Ops examples. Starts are rate-limited. Treat conversation links as private.
 
 ## Verification
 

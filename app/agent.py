@@ -54,7 +54,7 @@ def _resolve_conversation_api_key(conversation: Conversation) -> str | None:
     """Resolve TMS API key without ever falling back to settings for eval conversations."""
     session = object_session(conversation)
     runtime = session.info.get("runtime_settings", settings) if session else settings
-    if conversation.channel == "eval":
+    if conversation.channel in ("eval", "demo"):
         if not conversation.eval_tms_api_key:
             raise MissingEvalCredentialError(
                 f"Eval conversation {conversation.id} has no active eval_tms_api_key."

@@ -1,315 +1,251 @@
-(function () {
+(() => {
   "use strict";
-
+  const el = id => document.getElementById(id);
+  const start = el("start-demo-form");
+  const input = el("chat-input");
+  const chips = el("quick-reply-bar");
+  const examples = {
+    CUSTOMER_NOT_REACHABLE: ["When can I expect my parcel?", "Bhai mera parcel kab tak mil sakta hai?", "भाई मेरा पार्सल कब तक मिल सकता है?", "எனது பார்சல் எப்போது கிடைக்கும்?"],
+    ADDRESS_ISSUE: ["Flat 302, Shanti Apartments, near SBI ATM, 400013", "Flat 302, Shanti Apartments, SBI ATM ke paas, 400013", "फ्लैट 302, शांति अपार्टमेंट, SBI ATM के पास, 400013", "Flat 302, Shanti Apartments, SBI ATM அருகில், 400013"],
+    FUTURE_DELIVERY_REQUESTED: ["Can I choose another delivery date?", "Delivery kisi aur din ho sakti hai?", "क्या डिलीवरी किसी और दिन हो सकती है?", "வேறு நாளில் டெலிவரி செய்ய முடியுமா?"],
+    COD_NOT_READY: ["Can I pay online?", "UPI se pay kar sakta hoon?", "मुझे ऑनलाइन भुगतान करना है", "ஆன்லைனில் செலுத்த விரும்புகிறேன்"],
+    CUSTOMER_REFUSED: ["Please cancel and return it", "Order cancel karo", "कृपया ऑर्डर रद्द कीजिए", "ரத்து செய்யுங்கள்"]
+  };
+  const languages = ["en", "hinglish", "hi", "ta"];
+  const confirmations = [["Yes", "No"], ["Haan", "Nahi"], ["हाँ", "नहीं"], ["ஆம்", "இல்லை"]];
   const TERMINAL_STATES = new Set(["resolved", "opted_out", "closed_abusive"]);
-  const FAST_POLL_MS = 5000;
-  const IDLE_BACKOFF_MS = 120000;
-  const SLOW_POLL_MS = 30000;
+  const stateNames = { in_progress: "In progress", rto_confirmed: "Return confirmed", opted_out: "Opted out",
+    rescued: "Rescued", closed_abusive: "Closed", escalated_ops: "With Ops", human_takeover: "With Ops" };
+  let currentId = null;
+  let revision = 0;
+  let timer;
+  let sending = false;
+  let closed = false;
+  let lastActivity = Date.now();
+  let signature = "";
 
-  let activeConversationId = null;
-  let activeConversationClosed = false;
-  let lastActivityAt = Date.now();
-  let lastMessageSignature = "";
-  let pollTimer = null;
-
-  const el = (id) => document.getElementById(id);
-
-  function clearChildren(node) {
-    while (node.firstChild) {
-      node.removeChild(node.firstChild);
-    }
+  function show(id, text) {
+    el(id).textContent = text;
+    el(id).hidden = !text;
   }
 
-  function formatTime(iso) {
-    if (!iso) return "";
-    try {
-      return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-    } catch (_err) {
-      return "";
+  function example() {
+    el("example").textContent = "“" + examples[start.elements.reason.value][languages.indexOf(start.elements.language.value)] + "”";
+  }
+  start.addEventListener("change", example);
+  example();
+
+  async function request(url, body) {
+    const response = await fetch(url, body ? {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+    } : { cache: "no-store" });
+    if (!response.ok) {
+      const messages = {
+        404: "This conversation is unavailable. Start a new demo.",
+        409: "This shipment is unavailable. Please start another demo.",
+        410: "This session expired. Start a new demo.",
+        429: "Too many demos in a minute. Wait a minute and try again."
+      };
+      const error = new Error(messages[response.status] || "The sandbox is unavailable. Please try again.");
+      error.status = response.status;
+      throw error;
     }
+    return response.json();
   }
 
-  function isConversationTerminal(conversation) {
-    if (!conversation) return false;
-    if (conversation.opted_out) return true;
-    return TERMINAL_STATES.has(conversation.state);
-  }
+  function path() { return "/api/chat/" + encodeURIComponent(currentId); }
 
-  function stopPolling() {
-    if (pollTimer !== null) {
-      clearTimeout(pollTimer);
-      pollTimer = null;
-    }
-  }
-
-  function scheduleNextPoll() {
-    stopPolling();
-    if (!activeConversationId || activeConversationClosed || document.hidden) {
-      return;
-    }
-    const idleFor = Date.now() - lastActivityAt;
-    const delay = idleFor >= IDLE_BACKOFF_MS ? SLOW_POLL_MS : FAST_POLL_MS;
-    pollTimer = setTimeout(async () => {
-      if (!activeConversationId || activeConversationClosed || document.hidden) {
-        return;
-      }
-      try {
-        await loadConversation(activeConversationId);
-      } catch (_err) {}
-      scheduleNextPoll();
-    }, delay);
-  }
-
-  async function apiJson(url, options) {
-    const resp = await fetch(
-      url,
-      Object.assign({ credentials: "same-origin" }, options || {})
-    );
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error(data.detail || "Request failed (" + resp.status + ")");
-    }
-    return data;
-  }
-
-  function renderQuickReplies(chips, disabled) {
-    const bar = el("quick-reply-bar");
-    const actionsBox = el("quick-reply-actions");
-    const stopBox = el("quick-reply-stop");
-    clearChildren(actionsBox);
-    clearChildren(stopBox);
-
-    if (disabled || !Array.isArray(chips) || chips.length === 0) {
-      bar.classList.add("hidden");
-      return;
-    }
-
-    bar.classList.remove("hidden");
-    chips.forEach((chip) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.textContent = chip.label;
-      if (chip.kind === "stop") {
-        btn.className = "chip-btn-stop";
-        btn.addEventListener("click", () => sendMessageText(chip.text));
-        stopBox.appendChild(btn);
-      } else {
-        btn.className =
-          "chip-btn " + (chip.kind === "primary" ? "chip-btn-primary" : "");
-        btn.addEventListener("click", () => sendMessageText(chip.text));
-        actionsBox.appendChild(btn);
-      }
-    });
-  }
-
-  function showChatView(convId, shipment, conversation, messages, quickReplies) {
-    activeConversationId = convId;
-    el("start-panel").classList.add("hidden");
-    el("chat-panel").classList.remove("hidden");
-    el("new-demo-btn").classList.remove("hidden");
-
-    const brand = (shipment && shipment.brand) || "Dellivery";
-    const awb = (shipment && shipment.awb) || "";
-    const status = (shipment && shipment.status) || (conversation && conversation.state) || "open";
-    el("chat-subtitle").textContent = brand + (awb ? " • " + awb : "");
-
-    // Order context card (strictly textContent)
-    el("ctx-brand").textContent = brand;
-    el("ctx-awb").textContent = awb;
-    el("ctx-cod").textContent =
-      shipment && shipment.cod_amount !== null && shipment.cod_amount !== undefined
-        ? "COD ₹" + shipment.cod_amount + " • " + (shipment.reason_code || "")
-        : (shipment && shipment.reason_code) || "";
-    el("ctx-status").textContent = status;
-
-    const msgList = Array.isArray(messages) ? messages : [];
-    const signature = msgList.length + ":" + (msgList.length ? msgList[msgList.length - 1].id : "");
-    if (signature !== lastMessageSignature) {
-      lastMessageSignature = signature;
-      lastActivityAt = Date.now();
-    }
-
-    const container = el("chat-messages");
-    const shouldStickBottom =
-      container.scrollHeight - container.scrollTop - container.clientHeight < 60;
-    clearChildren(container);
-
-    msgList.forEach((msg) => {
-      const isCustomer = msg.sender === "customer";
-      const row = document.createElement("div");
-      row.className = "flex " + (isCustomer ? "justify-end" : "justify-start");
-
-      const bubble = document.createElement("div");
-      bubble.className =
-        "max-w-[82%] rounded-xl px-3.5 py-2 text-sm shadow-sm " +
-        (isCustomer
-          ? "bg-[#dcf8c6] text-slate-900 rounded-br-none"
-          : "bg-white text-slate-900 rounded-bl-none");
-
-      if (!isCustomer) {
-        const label = document.createElement("div");
-        label.className = "text-[10px] font-semibold uppercase text-emerald-800 mb-0.5";
-        label.textContent =
-          msg.sender === "human_ops" ? "Ops Specialist" : "Dellivery Assistant";
-        bubble.appendChild(label);
-      }
-
-      const body = document.createElement("div");
-      body.className = "whitespace-pre-wrap break-words";
-      body.textContent = msg.text;
-
-      const ts = document.createElement("div");
-      ts.className = "text-[10px] text-slate-500 mt-1 text-right";
-      ts.textContent = formatTime(msg.created_at);
-
-      bubble.appendChild(body);
-      bubble.appendChild(ts);
-      row.appendChild(bubble);
-      container.appendChild(row);
-    });
-
-    if (shouldStickBottom || msgList.length <= 2) {
-      container.scrollTop = container.scrollHeight;
-    }
-
-    const state = conversation ? conversation.state : "opened";
-    const optedOut = Boolean(conversation && conversation.opted_out);
-    const takeover = Boolean(conversation && conversation.human_takeover);
-    const awaitingOpsEscalation = state === "escalated_ops" && !takeover;
-    const terminal = isConversationTerminal(conversation);
-    activeConversationClosed = terminal;
-    const inputDisabled = terminal || awaitingOpsEscalation;
-
-    const notice = el("chat-status-notice");
-    const input = el("chat-input");
-    const sendBtn = el("chat-send-btn");
-
-    if (optedOut) {
-      notice.textContent = "You have opted out of notifications. Messaging is disabled.";
-      notice.classList.remove("hidden");
-      input.disabled = true;
-      sendBtn.disabled = true;
-      stopPolling();
-    } else if (terminal) {
-      notice.textContent = "This support session is closed (" + state + ").";
-      notice.classList.remove("hidden");
-      input.disabled = true;
-      sendBtn.disabled = true;
-      stopPolling();
-    } else if (awaitingOpsEscalation) {
-      notice.textContent = "Escalated to our operations team. Waiting for an ops specialist...";
-      notice.classList.remove("hidden");
-      input.disabled = true;
-      sendBtn.disabled = true;
-    } else {
-      notice.classList.add("hidden");
-      input.disabled = false;
-      sendBtn.disabled = false;
-    }
-
-    renderQuickReplies(quickReplies, inputDisabled);
-  }
-
-  async function loadConversation(convId) {
-    const data = await apiJson("/api/chat/" + encodeURIComponent(convId));
-    showChatView(
-      convId,
-      data.shipment,
-      data.conversation,
-      data.messages,
-      data.quick_replies
-    );
-  }
-
-  async function sendMessageText(text) {
-    const cleanText = (text || "").trim();
-    if (!activeConversationId || !cleanText || activeConversationClosed) return;
-    lastActivityAt = Date.now();
-    try {
-      await apiJson(
-        "/api/chat/" + encodeURIComponent(activeConversationId) + "/messages",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: cleanText }),
-        }
-      );
-      await loadConversation(activeConversationId);
-      scheduleNextPoll();
-    } catch (err) {
-      el("chat-status-notice").textContent = err.message;
-      el("chat-status-notice").classList.remove("hidden");
-    }
-  }
-
-  el("start-demo-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const errEl = el("start-error");
-    errEl.classList.add("hidden");
-    try {
-      const data = await apiJson("/api/chat/start", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          reason_code: el("demo-reason").value,
-          language: el("demo-language").value,
-          customer_name: el("demo-name").value.trim() || "Demo Customer",
-        }),
-      });
-      const nextUrl = new URL(window.location.href);
-      nextUrl.searchParams.set("conversation_id", data.conversation_id);
-      window.history.replaceState({}, "", nextUrl.toString());
-      lastActivityAt = Date.now();
-      await loadConversation(data.conversation_id);
-      scheduleNextPoll();
-    } catch (err) {
-      errEl.textContent = err.message;
-      errEl.classList.remove("hidden");
-    }
-  });
-
-  el("chat-send-form").addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const input = el("chat-input");
-    const text = input.value.trim();
-    if (!text) return;
+  function switchCase(id) {
+    clearTimeout(timer);
+    revision++;
+    currentId = id;
+    closed = false;
+    signature = "";
     input.value = "";
-    await sendMessageText(text);
-  });
-
-  el("new-demo-btn").addEventListener("click", () => {
-    stopPolling();
-    activeConversationId = null;
-    activeConversationClosed = false;
-    lastMessageSignature = "";
-    const nextUrl = new URL(window.location.href);
-    nextUrl.searchParams.delete("conversation_id");
-    window.history.replaceState({}, "", nextUrl.toString());
-    el("chat-panel").classList.add("hidden");
-    el("start-panel").classList.remove("hidden");
-    el("new-demo-btn").classList.add("hidden");
-    el("chat-subtitle").textContent = "WhatsApp Customer Support";
-  });
-
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
-      stopPolling();
-    } else if (activeConversationId && !activeConversationClosed) {
-      loadConversation(activeConversationId)
-        .then(() => scheduleNextPoll())
-        .catch(() => {});
-    }
-  });
-
-  const params = new URLSearchParams(window.location.search);
-  const initialConvId = params.get("conversation_id");
-  if (initialConvId) {
-    loadConversation(initialConvId)
-      .then(() => scheduleNextPoll())
-      .catch((err) => {
-        const errEl = el("start-error");
-        errEl.textContent = err.message;
-        errEl.classList.remove("hidden");
-      });
+    show("send-error", "");
+    show("start-error", "");
+    const url = new URL(location.href);
+    if (id) url.searchParams.set("conversation_id", id);
+    else url.searchParams.delete("conversation_id");
+    history.replaceState({}, "", url);
+    el("start-panel").hidden = Boolean(id);
+    el("chat-panel").hidden = el("new-demo-btn").hidden = !id;
   }
+
+  function schedule() {
+    clearTimeout(timer);
+    if (!currentId || closed || sending || document.hidden) return;
+    timer = setTimeout(refresh, Date.now() - lastActivity < 120000 ? 5000 : 30000);
+  }
+
+  function busy(on) {
+    sending = on;
+    input.disabled = el("chat-send-btn").disabled = on;
+    el("new-demo-btn").disabled = on;
+    chips.querySelectorAll("button").forEach(button => { button.disabled = on; });
+  }
+
+  function chip(label, text, kind) {
+    const button = document.createElement("button");
+    button.className = kind;
+    button.textContent = label;
+    button.addEventListener("click", () => send(text));
+    chips.appendChild(button);
+  }
+
+  function render(data) {
+    const { conversation: conv, shipment: ship, messages, last_classification: usage } = data;
+    const demo = conv.channel === "demo";
+    const status = ship.status || conv.state;
+    const lang = Math.max(0, languages.indexOf(conv.language));
+    const reason = Array.from(start.elements.reason).find(r => r.value === ship.reason_code);
+    const title = reason?.parentElement.querySelector("span:last-child")?.firstChild.textContent;
+    el("chat-subtitle").textContent = [demo ? "Sandbox" : "", title].filter(Boolean).join(" · ");
+    el("ctx-brand").textContent = ship.brand;
+    el("ctx-awb").textContent = ship.awb;
+    el("ctx-cod").textContent = ship.payment_mode === "PREPAID" ? "Online payment selected"
+      : [ship.payment_mode, ship.cod_amount == null ? "" : "₹" + ship.cod_amount].join(" ");
+    el("ctx-status").textContent = stateNames[status] || status.replaceAll("_", " ");
+    show("classification", usage ? "Last AI classification · " + usage.model + " · " + usage.tokens + " tokens" : "");
+
+    const next = [conv.id, conv.state, messages.length, messages.at(-1)?.id, conv.opted_out, conv.human_takeover].join(":");
+    if (signature === next) return;
+    const thread = el("chat-messages");
+    const follow = !signature || sending || thread.scrollHeight - thread.clientHeight - thread.scrollTop < 65;
+    signature = next;
+    lastActivity = Date.now();
+    thread.replaceChildren();
+    for (const msg of messages) {
+      const bubble = document.createElement("div");
+      bubble.className = msg.sender === "customer" ? "bubble customer" : "bubble";
+      if (msg.sender !== "customer") {
+        const sender = document.createElement("b");
+        sender.textContent = msg.sender === "human_ops" ? "Ops specialist" : "Delivery assistant";
+        bubble.appendChild(sender);
+      }
+      const body = document.createElement("div");
+      body.textContent = msg.text;
+      bubble.appendChild(body);
+      if (msg.created_at) {
+        const time = document.createElement("time");
+        time.textContent = new Date(msg.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        bubble.appendChild(time);
+      }
+      thread.appendChild(bubble);
+    }
+
+    const stopped = conv.opted_out || status === "opted_out";
+    const awaitingOpsEscalation = conv.state === "escalated_ops" && !conv.human_takeover;
+    closed = stopped || TERMINAL_STATES.has(conv.state) || (demo && awaitingOpsEscalation);
+    el("chat-send-form").hidden = closed || awaitingOpsEscalation;
+    el("again").hidden = !closed;
+    show("chat-status-notice", stopped ? "Opted out. No more messages will be sent for this customer."
+      : awaitingOpsEscalation ? (demo ? "This case needs human review. The demo ends here." : "Escalated to our operations team. Waiting for a specialist.") : closed ? "This conversation is closed."
+      : conv.human_takeover ? "An Ops specialist has taken over." : "");
+    chips.replaceChildren();
+    if (!closed && !awaitingOpsEscalation && !conv.human_takeover) {
+      if (conv.state === "awaiting_confirmation") {
+        confirmations[lang].forEach(value => chip(value, value, "confirm"));
+      } else {
+        const sample = examples[ship.reason_code]?.[lang];
+        if (demo && messages.length === 1 && sample) chip(sample, sample, "suggestion");
+        for (const option of data.quick_replies || []) {
+          if (option.kind !== "stop") chip(option.label, option.text, option.kind === "primary" ? "slot" : "action");
+        }
+      }
+      chip("STOP", "STOP", "stop");
+    }
+    if (follow) thread.scrollTop = thread.scrollHeight;
+  }
+
+  async function refresh() {
+    if (!currentId || closed || sending) return;
+    const version = ++revision;
+    try {
+      const data = await request(path());
+      if (version === revision) render(data);
+    } catch (err) {
+      if (version === revision && err.status === 404) {
+        switchCase(null);
+        show("start-error", err.message);
+      }
+    } finally {
+      if (version === revision) schedule();
+    }
+  }
+
+  async function send(text) {
+    if (!text.trim() || sending || closed || !currentId) return;
+    clearTimeout(timer);
+    revision++;
+    busy(true);
+    lastActivity = Date.now();
+    show("send-error", "");
+    show("chat-status-notice", "Waiting for a reply…");
+    try {
+      await request(path() + "/messages", { text: text.trim() });
+      input.value = "";
+      show("chat-status-notice", "");
+      render(await request(path()));
+    } catch (err) {
+      show("chat-status-notice", "");
+      if (err.status === 410 || err.status === 404) {
+        closed = true;
+        chips.replaceChildren();
+        el("chat-send-form").hidden = true;
+        el("again").hidden = false;
+        show("send-error", err.message);
+      } else {
+        show("send-error", "Couldn’t verify your message. Check the conversation before trying again.");
+      }
+    } finally {
+      busy(false);
+      schedule();
+    }
+  }
+
+  async function launch(id) {
+    const button = el("start-btn");
+    if (button.disabled) return;
+    button.disabled = true;
+    button.firstElementChild.textContent = id ? "Opening chat…" : "Creating shipment…";
+    show("start-error", "");
+    try {
+      if (!id) {
+        const result = await request("/api/chat/start", {
+          isolated_demo: true,
+          reason_code: start.elements.reason.value,
+          language: start.elements.language.value,
+          customer_name: el("demo-name").value.trim() || "Asha"
+        });
+        id = result.conversation_id;
+      }
+      const data = await request("/api/chat/" + encodeURIComponent(id));
+      switchCase(id);
+      render(data);
+      window.scrollTo(0, 0);
+      schedule();
+    } catch (err) {
+      switchCase(null);
+      show("start-error", err.status ? err.message : "Couldn’t connect to the demo. Please try again.");
+    } finally {
+      button.disabled = false;
+      button.firstElementChild.textContent = "Start chat";
+    }
+  }
+
+  start.addEventListener("submit", event => { event.preventDefault(); launch(null); });
+  el("chat-send-form").addEventListener("submit", event => { event.preventDefault(); send(input.value); });
+  function reset() {
+    switchCase(null);
+    window.scrollTo(0, 0);
+  }
+  el("new-demo-btn").addEventListener("click", reset);
+  el("again").addEventListener("click", reset);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) clearTimeout(timer);
+    else refresh();
+  });
+  const initial = new URLSearchParams(location.search).get("conversation_id");
+  if (initial) launch(initial);
 })();

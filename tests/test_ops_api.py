@@ -27,6 +27,58 @@ from app.state_store import (
 from app.tms_client import TMSClient
 
 
+def test_judge_demo_preserves_stop_and_isolates_reused_phone(tmp_path, monkeypatch):
+    from app.state_store import record_phone_opt_out
+
+    keys = iter(["trial-one", "trial-two", "trial-two", "tenant-ops-key", ""])
+    writes = []
+
+    def handler(request):
+        if request.url.path == "/v1/sandbox/tenants":
+            return httpx.Response(201, json={"api_key": next(keys)})
+        auth = request.headers.get("authorization", "")
+        if request.url.path == "/v1/sandbox/ndr":
+            awb = {"Bearer trial-one": "FIRST", "Bearer trial-two": "SECOND",
+                   "Bearer tenant-ops-key": "DEFAULT"}[auth]
+            return httpx.Response(200, json=_sample_ndr(awb))
+        writes.append((request.url.path, auth))
+        return httpx.Response(200, json={"awb": "FIRST", "opted_out": True})
+
+    try:
+        factory, _ = _configure_app(tmp_path, monkeypatch, handler, demo_rate_limit_max=6)
+        with factory() as session:
+            record_phone_opt_out(session, "+919876501521", tenant_api_key="tenant-ops-key")
+        with TestClient(app) as client:
+            start = "/api/chat/start"
+            assert client.post(start, json={}).status_code == 409
+            for awb in ("FIRST", "SECOND"):
+                result = client.post(start, json={"isolated_demo": True})
+                assert result.status_code == 200 and result.json()["awb"] == awb
+                cid = result.json()["conversation_id"]
+                url = "/api/chat/" + cid
+                detail = client.get(url)
+                assert detail.status_code == 200 and "trial-" not in result.text + detail.text
+                assert client.get("/api/ops/conversations/" + cid,
+                                  auth=("ops", "super-secret-ops-pass")).status_code in (403, 404)
+                with factory() as session:
+                    conv = session.get(Conversation, cid)
+                    assert conv.channel == "demo" and conv.eval_tms_api_key.startswith("enc:v1:")
+                    if awb == "SECOND":
+                        conv.eval_tms_api_key = None
+                        session.commit()
+                if awb == "FIRST":
+                    stop = client.post(url + "/messages", json={"text": "STOP"}).json()
+                    assert stop["opted_out"] is True and len(stop["messages"]) == 1
+                    assert client.post(url + "/messages", json={"text": "hello"}).json()["messages"] == []
+                    assert len(writes) == 1 and writes[0][1] == "Bearer trial-one"
+                else:
+                    assert client.post(url + "/messages", json={"text": "hello"}).status_code == 410
+            for code in (502, 502, 502, 429):
+                assert client.post(start, json={"isolated_demo": True}).status_code == code
+    finally:
+        _cleanup_app_state()
+
+
 def _sample_ndr(
     awb: str = "OPSAWB001",
     *,

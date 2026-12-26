@@ -1,98 +1,77 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Dellivery NDR Rescue — Customer Chat</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <link rel="stylesheet" href="/static/css/ops.css" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Delivery assistant · Dellivery NDR Rescue</title>
+  <link rel="stylesheet" href="/static/css/chat.css">
+  <script defer src="/static/js/chat.js"></script>
 </head>
-<body class="bg-slate-200 min-h-screen flex items-center justify-center p-3 sm:p-4">
-  <div class="w-full max-w-md bg-white rounded-2xl shadow-xl overflow-hidden border border-slate-300 flex flex-col h-[88vh] max-h-[780px]">
-    <!-- Header -->
-    <header class="bg-[#075e54] text-white px-4 py-3 flex items-center justify-between gap-3">
-      <div>
-        <h1 class="font-semibold text-base leading-tight">Dellivery NDR Rescue</h1>
-        <p id="chat-subtitle" class="text-xs text-emerald-100 mt-0.5">WhatsApp Customer Support</p>
-      </div>
-      <button id="new-demo-btn" type="button" class="text-xs bg-emerald-800 hover:bg-emerald-700 px-2.5 py-1 rounded hidden">
-        New Demo
-      </button>
-    </header>
-
-    <!-- Start Demo Panel -->
-    <section id="start-panel" class="p-5 space-y-4 overflow-y-auto flex-1 bg-[#efeae2]">
-      <div class="bg-white rounded-xl p-4 shadow-sm space-y-3 border border-slate-200">
-        <h2 class="text-sm font-semibold text-slate-800">Start Demo NDR Chat</h2>
-        <p class="text-xs text-slate-600">Launch a sandbox delivery exception chat in English, Hinglish, Hindi, or Tamil.</p>
-
-        <form id="start-demo-form" class="space-y-3">
-          <div>
-            <label for="demo-reason" class="block text-xs font-medium text-slate-700 mb-1">NDR Reason Code</label>
-            <select id="demo-reason" class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm bg-white">
-              <option value="CUSTOMER_NOT_REACHABLE">CUSTOMER_NOT_REACHABLE</option>
-              <option value="ADDRESS_ISSUE">ADDRESS_ISSUE</option>
-              <option value="FUTURE_DELIVERY_REQUESTED">FUTURE_DELIVERY_REQUESTED</option>
-              <option value="CUSTOMER_REFUSED">CUSTOMER_REFUSED</option>
-              <option value="COD_NOT_READY">COD_NOT_READY</option>
-            </select>
-          </div>
-          <div>
-            <label for="demo-language" class="block text-xs font-medium text-slate-700 mb-1">Preferred Language</label>
-            <select id="demo-language" class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm bg-white">
-              <option value="en">English (en)</option>
-              <option value="hinglish">Hinglish (hinglish)</option>
-              <option value="hi">Hindi (hi)</option>
-              <option value="ta">Tamil (ta)</option>
-            </select>
-          </div>
-          <div>
-            <label for="demo-name" class="block text-xs font-medium text-slate-700 mb-1">Customer Name</label>
-            <input id="demo-name" type="text" value="Asha" class="w-full rounded-md border border-slate-300 px-3 py-2 text-sm" />
-          </div>
-          <p id="start-error" class="hidden text-xs text-rose-700 bg-rose-50 px-2.5 py-1.5 rounded border border-rose-200"></p>
-          <button type="submit" class="w-full bg-[#128c7e] hover:bg-[#0f7a6e] text-white font-medium text-sm py-2.5 rounded-lg shadow-sm transition">
-            Start Sandbox Chat
-          </button>
-        </form>
-      </div>
-    </section>
-
-    <!-- Chat Thread Panel -->
-    <section id="chat-panel" class="hidden flex-1 flex flex-col min-h-0 bg-[#efeae2]">
-      <!-- Order Context Card -->
-      <div id="order-context-card" class="bg-white/95 backdrop-blur border-b border-slate-200 px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
-        <div class="min-w-0">
-          <div class="font-semibold text-slate-900 truncate">
-            <span id="ctx-brand">Dellivery</span> • <span id="ctx-awb" class="font-mono"></span>
-          </div>
-          <div id="ctx-cod" class="text-[11px] text-slate-500"></div>
-        </div>
-        <span id="ctx-status" class="shrink-0 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-800"></span>
-      </div>
-
-      <!-- Messages -->
-      <div id="chat-messages" class="flex-1 p-4 space-y-2.5 overflow-y-auto"></div>
-
-      <!-- Status Notice -->
-      <div id="chat-status-notice" class="hidden px-4 py-2 text-xs font-medium text-center bg-amber-50 text-amber-900 border-t border-amber-200"></div>
-
-      <!-- Quick-Reply Chips (Action chips + visually separated STOP chip) -->
-      <div id="quick-reply-bar" class="hidden px-3 py-2 bg-slate-100 border-t border-slate-200 flex items-center justify-between gap-2">
-        <div id="quick-reply-actions" class="flex flex-wrap gap-1.5"></div>
-        <div id="quick-reply-stop" class="shrink-0 pl-2 border-l border-slate-300"></div>
-      </div>
-
-      <!-- Input -->
-      <form id="chat-send-form" class="p-3 bg-[#f0f2f5] border-t border-slate-300 flex items-center gap-2">
-        <input id="chat-input" type="text" placeholder="Type a message..." class="flex-1 rounded-full bg-white border border-slate-300 px-4 py-2 text-sm focus:outline-none focus:border-emerald-600 disabled:bg-slate-100" />
-        <button id="chat-send-btn" type="submit" class="rounded-full bg-[#075e54] hover:bg-[#064e46] text-white text-sm font-medium px-4 py-2 disabled:opacity-40">
-          Send
-        </button>
-      </form>
-    </section>
+<body>
+<header>
+  <div class="brand"><span class="logo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"/></svg></span>Dellivery <span>NDR Rescue</span></div>
+  <button id="new-demo-btn" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New demo</button>
+</header>
+<main>
+<section id="start-panel">
+  <div class="intro">
+    <div class="eyebrow">Interactive demo</div>
+    <h1>Try the delivery assistant</h1>
+    <p>Play the customer. Pick a delivery problem and chat with the agent.</p>
+    <svg class="art" aria-hidden="true" viewBox="0 0 248 140">
+      <ellipse cx="133" cy="116" rx="91" ry="12" fill="#d1e6df"/>
+      <path d="M11 98C10 59 66 92 58 56S12 37 29 17s65 17 95 10M164 94q75 3 54-42" stroke="#629c92" stroke-width="2" stroke-dasharray="5 6" fill="none"/>
+      <circle cx="11" cy="98" r="6" fill="#fff" stroke="#087d70" stroke-width="3"/>
+      <path d="M72 42l62-26 60 25-62 29z" fill="#ffe4b3"/>
+      <path d="M72 42l60 26v58l-60-28z" fill="#e8a463"/>
+      <path d="M132 68l62-27v58l-62 27z" fill="#f7bf7b"/>
+      <path d="M98 31l15-6 60 25v24l-15 7V57z" fill="#12897c"/>
+      <path d="M158 57l15-7v24l-15 7z" fill="#07665e"/>
+      <path d="M82 61l32 14v22L82 83z" fill="white"/>
+      <path d="M87 68l22 10m-22-5 14 6m-14-1 20 9" stroke="#48716b" stroke-width="2"/>
+      <path d="M215 58c-7-9-20-22-20-34a20 20 0 1 1 40 0c0 12-13 25-20 34" fill="#07665e"/>
+      <circle cx="215" cy="23" r="8" fill="#f3fffb"/>
+      <path d="M54 94v16m-8-8h16M164 9h12m-6-6v12" stroke="#169581" stroke-width="2.5" stroke-linecap="round"/>
+    </svg>
   </div>
-
-  <script src="/static/js/chat.js"></script>
+  <form id="start-demo-form">
+    <fieldset><legend>Delivery scenario</legend>
+      <div class="choices">
+        <label><input type="radio" name="reason" value="CUSTOMER_NOT_REACHABLE" checked><span class="symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h4l2 5-3 2a14 14 0 0 0 5 5l2-3 5 2v4q0 2-3 2C9 20 4 15 3 7q0-3 2-3M15 4l6 6m0-6-6 6"/></svg></span><span>Missed delivery<small>Arrange another attempt</small></span></label>
+        <label><input type="radio" name="reason" value="ADDRESS_ISSUE"><span class="symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0M15 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg></span><span>Address issue<small>Correct the delivery address</small></span></label>
+        <label><input type="radio" name="reason" value="FUTURE_DELIVERY_REQUESTED"><span class="symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18v14H3zM3 10h18M8 3v5m8-5v5M8 15h2m4 0h2"/></svg></span><span>Deliver later<small>Choose a date and time slot</small></span></label>
+        <label><input type="radio" name="reason" value="COD_NOT_READY"><span class="symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h16V3L3 6v14h18V6M21 11h-6v4h6"/></svg></span><span>Cash not ready<small>Switch to online payment</small></span></label>
+        <label><input type="radio" name="reason" value="CUSTOMER_REFUSED"><span class="symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10l5-5m-5 5 5 5M4 10h11a6 6 0 0 1 0 12h-3"/></svg></span><span>Order refused<small>Confirm a return</small></span></label>
+      </div>
+    </fieldset>
+    <div class="setup">
+      <fieldset><legend>Chat language</legend>
+        <div class="languages"><label><input type="radio" name="language" value="en" checked><span>English</span></label><label><input type="radio" name="language" value="hinglish"><span>Hinglish</span></label><label><input type="radio" name="language" value="hi"><span>हिन्दी</span></label><label><input type="radio" name="language" value="ta"><span>தமிழ்</span></label></div>
+      </fieldset>
+      <label for="demo-name">Demo name <span>(optional)</span></label>
+      <input id="demo-name" placeholder="Asha" autocomplete="off" maxlength="48">
+      <small>Use a fictional name and address.</small>
+      <div class="tip"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 3H4a2 2 0 0 0-2 2v12h5v5l6-5h9V5a2 2 0 0 0-2-2M7 8h10M7 12h6"/></svg><div><b>Try saying</b><p id="example"></p></div></div>
+      <p id="start-error" role="alert" hidden></p>
+      <button class="primary" id="start-btn"><span>Start chat</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></button>
+      <small class="safe">Each chat uses a new test shipment. No real deliveries or payments.</small>
+    </div>
+  </form>
+</section>
+<section id="chat-panel" hidden>
+  <div class="chat-title"><span class="logo"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 3H4a2 2 0 0 0-2 2v12h5v5l6-5h9V5a2 2 0 0 0-2-2M7 8h10M7 12h6"/></svg></span><div><h1>Delivery assistant</h1><small id="chat-subtitle"></small></div><span id="ctx-status"></span></div>
+  <div class="order"><strong id="ctx-brand"></strong><span id="ctx-awb"></span><span id="ctx-cod"></span></div>
+  <div id="chat-messages" role="log" aria-label="Conversation" aria-live="polite"></div>
+  <div class="compose">
+    <small id="classification" hidden></small>
+    <p id="chat-status-notice" role="status" hidden></p>
+    <p id="send-error" role="alert" hidden></p>
+    <div id="quick-reply-bar"></div>
+    <form id="chat-send-form"><input id="chat-input" aria-label="Your message" placeholder="Type a message…" autocomplete="off" maxlength="1000" required><button class="primary" id="chat-send-btn" aria-label="Send"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 3 3 10l8 3 3 8zM11 13 21 3"/></svg></button></form>
+    <button id="again" class="primary" hidden>Try another scenario</button>
+  </div>
+</section>
+</main>
 </body>
 </html>

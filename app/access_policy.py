@@ -68,6 +68,13 @@ def authorize_public_chat_conversation(
 ) -> tuple[Conversation, Shipment]:
     conv, shipment = _load(session, conversation_id)
     tenant = ops_tenant(settings)
+    if conv.channel == "demo":
+        # Only the server can issue a demo UUID. Never expose an Ops or eval
+        # conversation through this branch, even if the tenant was misconfigured.
+        if (not conv.tenant_fingerprint or conv.tenant_fingerprint == tenant
+                or conv.tenant_fingerprint != shipment.tenant_fingerprint):
+            raise HTTPException(404, "Conversation not found.")
+        return conv, shipment
     if (conv.channel != "web_chat" or conv.tenant_fingerprint != tenant
             or shipment.tenant_fingerprint != tenant):
         raise HTTPException(404, "Conversation not found.")
@@ -134,7 +141,7 @@ def purge_expired_eval_credentials(
 ) -> int:
     result = session.execute(
         update(Conversation).where(
-            Conversation.channel == "eval",
+            Conversation.channel.in_(("eval", "demo")),
             Conversation.eval_tms_api_key.is_not(None),
             func.coalesce(Conversation.last_message_at, Conversation.started_at) < _cutoff(settings, now_utc),
         ).values(eval_tms_api_key=None).execution_options(synchronize_session="fetch")

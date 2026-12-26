@@ -424,7 +424,7 @@ def create_conversation(
         state="opened",
         eval_tms_api_key=(
             encrypt_eval_credential(eval_tms_api_key, runtime_settings or config_module.settings)
-            if channel == "eval" and eval_tms_api_key else None
+            if channel in ("eval", "demo") and eval_tms_api_key else None
         ),
         started_at=now,
         updated_at=now,
@@ -587,7 +587,7 @@ def serialize_conversation(conversation: Conversation) -> dict[str, Any]:
         "owner_type": conversation.owner_type,
         "language": conversation.language,
         "state": conversation.state,
-        "pending_action_json": None if conversation.channel == "eval" else conversation.pending_action_json,
+        "pending_action_json": conversation.pending_action_json if conversation.channel == "web_chat" else None,
         "reminder_sent": conversation.reminder_sent,
         "human_takeover": conversation.human_takeover,
         "opted_out": conversation.opted_out,

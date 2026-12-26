@@ -30,10 +30,12 @@ import app.config as config_module
 from app.db import SessionLocal, normalize_database_url
 from app.access_policy import (
     authorize_ops_conversation, authorize_public_chat_conversation, ops_tenant,
+    decrypt_eval_credential, EvalCredentialExpiredError, purge_expired_eval_credentials,
 )
+from app.ledger import compute_api_key_fingerprint
 from app.privacy_policy import sanitize_timeline
 from app.llm_client import GeminiLLMClient
-from app.models import Conversation, Message, Shipment
+from app.models import Conversation, LlmUsageEvent, Message, Shipment
 from app.poller import poll_open_ndrs, sweep_no_reply_reminders
 from app.state_store import (
     TERMINAL_CONVERSATION_STATES,
@@ -78,6 +80,7 @@ class OpsReplyRequest(BaseModel):
 
 
 class ChatStartRequest(BaseModel):
+    isolated_demo: bool = False
     awb: str | None = None
     reason_code: str | None = None
     language: str | None = None
@@ -936,7 +939,7 @@ async def start_customer_chat(
 
     # Public demo sandbox creation (rate-limited, never queries arbitrary AWBs)
     _check_demo_rate_limit(request)
-    if not runtime_settings.tms_api_key:
+    if not runtime_settings.tms_api_key and not payload.isolated_demo:
         raise HTTPException(
             status_code=400,
             detail="TMS_API_KEY is not configured for sandbox demo creation.",
@@ -948,12 +951,26 @@ async def start_customer_chat(
     lang = normalize_language(payload.language or "en")
     customer_name = (payload.customer_name or "Demo Customer").strip()[:80] or "Demo Customer"
 
+    tenant_key = runtime_settings.tms_api_key
     try:
+        if payload.isolated_demo:
+            # Sandbox NDRs reuse a phone. Isolate each trial without lifting STOP.
+            tenant = await tms_client.create_sandbox_tenant("chat-" + uuid.uuid4().hex[:16])
+            key = tenant.get("api_key") if isinstance(tenant, dict) else None
+            if not isinstance(key, str) or not key.strip() or key.strip() == tenant_key.strip():
+                raise HTTPException(502, "Could not start an isolated demo. Please try again.")
+            tenant_key = key.strip()
+            with session_factory() as session:
+                purge_expired_eval_credentials(session, runtime_settings)
+                if session.scalar(select(Shipment.awb).where(
+                    Shipment.tenant_fingerprint == compute_api_key_fingerprint(tenant_key)
+                ).limit(1)):
+                    raise HTTPException(502, "Sandbox session already used. Please try again.")
         sandbox_resp = await tms_client.create_sandbox_ndr(
             reason_code=reason,
             language=lang,
             customer_name=customer_name,
-            api_key=runtime_settings.tms_api_key,
+            api_key=tenant_key,
         )
     except TMSClientError as exc:
         raise HTTPException(
@@ -970,7 +987,7 @@ async def start_customer_chat(
             shipment = upsert_shipment_from_ndr(
                 session,
                 ndr_payload,
-                tenant_api_key=runtime_settings.tms_api_key,
+                tenant_api_key=tenant_key,
             )
         except TenantMismatchError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -979,8 +996,10 @@ async def start_customer_chat(
             conv = create_conversation(
                 session,
                 shipment.awb,
-                channel="web_chat",
+                channel="demo" if payload.isolated_demo else "web_chat",
                 language=lang,
+                eval_tms_api_key=tenant_key if payload.isolated_demo else None,
+                runtime_settings=runtime_settings,
             )
         except CustomerOptedOutError as exc:
             raise HTTPException(
@@ -1000,13 +1019,25 @@ async def start_customer_chat(
 
 @router.get("/api/chat/{conversation_id}")
 def get_customer_chat(conversation_id: str, request: Request) -> dict[str, Any]:
-    """Fetch existing web_chat conversation state and messages strictly by UUID."""
+    """Fetch an existing customer chat or isolated demo by UUID."""
     conv_uuid = _parse_uuid_or_404(conversation_id)
     session_factory = _get_session_factory(request)
     with session_factory() as session:
         conv, shipment = authorize_public_chat_conversation(
             session, conv_uuid, get_runtime_settings(request)
         )
+        demo_info = {}
+        if conv.channel == "demo":
+            usage = session.scalar(
+                select(LlmUsageEvent).where(
+                    LlmUsageEvent.conversation_id == conv.id,
+                    LlmUsageEvent.tenant_key_hash == conv.tenant_fingerprint,
+                ).order_by(LlmUsageEvent.id.desc()).limit(1)
+            )
+            if usage is not None:
+                demo_info["last_classification"] = {
+                    "model": usage.model, "tokens": usage.total_tokens,
+                }
 
         msgs = (
             session.query(Message)
@@ -1015,6 +1046,7 @@ def get_customer_chat(conversation_id: str, request: Request) -> dict[str, Any]:
             .all()
         )
         return {
+            **demo_info,
             "conversation": serialize_conversation(conv),
             "shipment": _serialize_shipment_safe(shipment),
             "messages": [_serialize_message(m) for m in msgs],
@@ -1038,6 +1070,17 @@ async def post_customer_chat_message(
             session, conv_uuid, runtime_settings
         )
         session.info["runtime_settings"] = runtime_settings
+        if conv.channel == "demo":
+            if conv.opted_out or conv.state in TERMINAL_CONVERSATION_STATES or conv.state == "escalated_ops":
+                return {"messages": [], "state": conv.state, "human_takeover": False,
+                        "opted_out": conv.opted_out}
+            # Check inactivity before storing a new message can refresh the TTL.
+            try:
+                key = decrypt_eval_credential(conv.eval_tms_api_key, conv, runtime_settings)
+            except EvalCredentialExpiredError:
+                key = None
+            if not key or compute_api_key_fingerprint(key) != conv.tenant_fingerprint:
+                raise HTTPException(410, "Demo session expired. Start a new demo.")
         tms_client = _get_tms_client(request)
         llm_client = _get_llm_client(request)
 
