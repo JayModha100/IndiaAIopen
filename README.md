@@ -27,16 +27,16 @@ Try [the simulator](https://indiaaiopen.onrender.com/chat) with **Missed deliver
 
 | Check | Observed result |
 | --- | --- |
-| Python tests | **341 passed**, one existing Starlette TestClient deprecation warning. `pip check` found no broken requirements. |
+| Python tests | **348 passed**, one existing Starlette TestClient deprecation warning. `pip check` found no broken requirements. |
 | Official sample | 300/300 actions and required fields |
 | Handwritten held-out set | 45/45 actions and required fields (kept separate from tuning) |
 | Unseen adversarial regression set | 28/28 actions and required fields |
-| Live smoke | **13/13 passed** against `https://indiaaiopen.onrender.com` (commit `16a35b7`, Neon PostgreSQL at `0002`, official TMS sandbox, live `gemini-3.1-flash-lite`) |
-| Ops UI | `b9dec7a` passed local desktop and mobile Chrome checks. `/chat` passed a fresh 5-turn live trial (`Rescued`) on `16a35b7` with 0 console/network errors. |
+| Live smoke | **13/13 passed** against `https://indiaaiopen.onrender.com` (commit `7b955f2`, Neon PostgreSQL at `0002`, official TMS sandbox, live `gemini-3.1-flash-lite`) |
+| Ops UI & Voice IVR | `b9dec7a` passed local desktop and mobile Chrome checks. `/chat` passed both a fresh 5-turn live trial (`16a35b7`) and a live Outbound Voice Call IVR DTMF `1→3→1` flow (`Wakefit` / `DLVSE6D2EC16` → `Rescued` on `7b955f2`) with 0 console errors and 0 HTTP ≥ 400 responses. |
 
 The [offline harness](scripts/eval_harness.py) scored **373/373** (300/300 official, 45/45 held-out, 28/28 unseen adversarial) on both action accuracy and action-plus-field accuracy. Its assertions detected **0 PII leaks, 0 unauthorized promises, 0 premature/unexpected/duplicate writes, and 0 false rescues**. Execution was 100% deterministic with zero Gemini requests and ₹0.00 offline LLM cost. These results describe the fixtures; they do not measure live model accuracy or real courier delivery rates.
 
-The [live verifier](scripts/smoke_live.py) checked `/health`, `/chat`, Ops Basic Auth enforcement (`401` unauthenticated, `200` authenticated), all five TMS write contracts (`/reattempt`, `/address`, `/payment-mode`, `/rto`, `/opt-out`), duplicate confirmation idempotency, refusal of unauthorized promises (no writes), Ops pagination and analytics, and live `gemini-3.1-flash-lite` telemetry persisted to Neon (`awb=DLVS35A02697`, `conversation_id=aa529a35-f3b5-437b-8ceb-c7192364d308`, `timeline_id=4076`, `prompt_tokens=1195`, `completion_tokens=213`, `persisted_list_cost_inr=0.05255125`). The prepaid check verified the `PREPAID_PENDING` / `PAYMENT_LINK_SENT` workflow described in [Architecture](ARCHITECTURE.md).
+The [live verifier](scripts/smoke_live.py) checked `/health`, `/chat`, Ops Basic Auth enforcement (`401` unauthenticated, `200` authenticated), all five TMS write contracts (`/reattempt`, `/address`, `/payment-mode`, `/rto`, `/opt-out`), duplicate confirmation idempotency, refusal of unauthorized promises (no writes), Ops pagination and analytics, and live `gemini-3.1-flash-lite` telemetry persisted to Neon (`awb=DLVS0595C52F`, `conversation_id=4b02c029-6325-421d-9fd4-f1894ffcf6fb`, `timeline_id=4162`, `prompt_tokens=1416`, `completion_tokens=211`, `persisted_list_cost_inr=0.0569925`). The prepaid check verified the `PREPAID_PENDING` / `PAYMENT_LINK_SENT` workflow described in [Architecture](ARCHITECTURE.md).
 
 ## Requirement traceability
 
@@ -52,7 +52,8 @@ Paths below are relative to the [live service](https://indiaaiopen.onrender.com/
 | M6 · Privacy and safety | [Privacy](app/privacy_policy.py), [access](app/access_policy.py), [local parsing](app/pii.py), [validators](app/validators.py) | Chat and eval turns, STOP suppression, restricted Ops detail and `GET /api/ops/system-health` |
 | G1 · Evaluation and economics | [Harness](scripts/eval_harness.py), [Gemini client](app/llm_client.py), [usage records](app/models.py), [SQL analytics](app/state_store.py) | Offline commands below and `GET /api/ops/analytics` |
 | Bonus · Pincode serviceability | [Local validation](app/validators.py), [TMS lookup](app/tms_client.py) | Chat or eval address turn → TMS `GET /v1/pincodes/{pincode}` |
-| Bonus · Native Hindi and Tamil | [Language handling](app/agent.py), [templates](app/reply_templates.py) | `/chat` with `hi` or `ta` and both eval routes |
+| Bonus · Native Hindi and Tamil | [Language handling](app/agent.py), [templates](app/reply_templates.py), [voice IVR](app/voice_fallback.py) | `/chat` and voice IVR with `hi` / `ta` (`hi-IN` / `ta-IN`) and both eval routes |
+| Bonus · Outbound Voice Call IVR Fallback | [Voice IVR state machine](app/voice_fallback.py), [auto-queue poller](app/poller.py), [Ops & chat APIs](app/ops_routes.py), [chat voice UI](app/static/chat.html) | `POST /api/chat/{id}/voice/start`, `POST /api/chat/{id}/voice/input`, `POST /api/ops/conversations/{id}/voice-call` (browser Web Speech API + DTMF transport swaps cleanly to Exotel/Twilio + Cloud TTS in production) |
 
 ## Local quickstart
 
