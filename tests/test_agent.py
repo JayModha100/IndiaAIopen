@@ -1210,3 +1210,46 @@ def test_brand_name_excluded_from_abuse_and_guardrailed_gemini_replies(tmp_path)
         asyncio.run(run())
     finally:
         eng.dispose()
+
+
+def test_mixed_case_profanity_closes_politely_while_actionable_cancel_proceeds(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'profanity_check.db'}"
+    eng = create_db_engine(db_url)
+    init_db(eng)
+    sf = create_session_factory(eng)
+    posts: list[str] = []
+
+    def tms_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posts.append(request.url.path)
+        return httpx.Response(200, json={})
+
+    tms = TMSClient(api_key="k1", session_factory=sf, transport=httpx.MockTransport(tms_handler))
+
+    async def run() -> None:
+        async with tms:
+            with sf() as s:
+                upsert_shipment_from_ndr(s, _ndr("PROF1", phone="9000000096"), tenant_api_key="k1")
+                c1 = create_conversation(s, "PROF1", language="en")
+                r1 = await handle_customer_message(s, tms, None, c1.id, "FUCk off", now_ist=MONDAY_NOW)
+                assert r1 == [templates.close_politely("en")]
+                s.refresh(c1)
+                assert c1.state == "closed_abusive"
+                assert posts == []
+
+                # Frustrated-but-actionable cancellation still asks for RTO confirmation
+                upsert_shipment_from_ndr(s, _ndr("PROF2", phone="9000000097"), tenant_api_key="k1")
+                c2 = create_conversation(s, "PROF2", language="en")
+                r2 = await handle_customer_message(
+                    s, tms, None, c2.id, "fuck this, just cancel it", now_ist=MONDAY_NOW
+                )
+                s.refresh(c2)
+                assert c2.state == "awaiting_confirmation"
+                assert json.loads(c2.pending_action_json)["action"] == "rto"
+                assert "cancel" in r2[0].lower() or "rto" in r2[0].lower()
+                assert posts == []
+
+    try:
+        asyncio.run(run())
+    finally:
+        eng.dispose()

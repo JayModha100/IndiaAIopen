@@ -27,7 +27,7 @@ Try [the simulator](https://indiaaiopen.onrender.com/chat) with **Missed deliver
 
 | Check | Observed result |
 | --- | --- |
-| Python tests | **340 passed**, one existing Starlette TestClient deprecation warning. `pip check` found no broken requirements. |
+| Python tests | **341 passed**, one existing Starlette TestClient deprecation warning. `pip check` found no broken requirements. |
 | Official sample | 300/300 actions and required fields |
 | Handwritten held-out set | 45/45 actions and required fields (kept separate from tuning) |
 | Unseen adversarial regression set | 28/28 actions and required fields |
