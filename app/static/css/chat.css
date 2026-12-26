@@ -126,3 +126,23 @@ time { display: block; color: var(--muted); font-size: 11px; margin-top: 5px; te
   .bubble { max-width: 92%; font-size: 14px; }
   .compose { padding-bottom: max(12px,env(safe-area-inset-bottom)); }
 }
+.header-actions { display: flex; align-items: center; gap: 8px; }
+#voice-call-open-btn { border: 1px solid var(--border); color: var(--green); padding: 9px 12px; border-radius: 10px; font-size: 13px; background: var(--mint); }
+#voice-call-open-btn:hover { border-color: var(--green); }
+#voice-modal { width: min(440px, calc(100vw - 24px)); border: 1px solid var(--border); border-radius: 18px; padding: 18px; box-shadow: 0 18px 50px #0c443c29; color: var(--ink); }
+#voice-modal::backdrop { background: rgb(19 46 49 / .42); }
+.voice-head, .voice-tools, .voice-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.voice-tools button, .voice-foot button, #voice-options span { border: 1px solid var(--border); border-radius: 9px; padding: 7px 11px; font-size: 13px; }
+#voice-mute-btn[aria-pressed=true] { background: #fff4ee; color: #9b321d; border-color: #efd6d4; }
+#voice-transcript { margin: 14px 0 10px; max-height: 220px; overflow: auto; background: #edf4f1; border-radius: 12px; padding: 12px; display: grid; gap: 8px; font-size: 13px; }
+.voice-line { padding: 9px 11px; border-radius: 10px; background: white; border: 1px solid var(--border); }
+.voice-line.user { background: #cff3e4; border-color: #bce8d7; margin-left: auto; max-width: 85%; }
+.voice-line b { display: block; font-size: 11px; color: var(--green); margin-bottom: 2px; }
+#voice-options { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+#voice-options span { background: #f3f8f7; color: var(--muted); font-size: 12px; padding: 5px 9px; }
+.voice-keypad { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
+.dtmf-btn { border: 1px solid #bdd8d3; background: white; border-radius: 10px; min-height: 44px; font-size: 15px; color: var(--green); }
+.dtmf-btn:hover { background: var(--mint); border-color: var(--green); }
+.dtmf-btn.stop { color: #a3372f; border-color: #efd6d4; font-size: 13px; }
+#voice-mic-btn { background: var(--green); color: white; border-color: var(--green); flex: 1; }
+#voice-end-btn { margin-left: auto; color: #a3372f; border-color: #efd6d4; }

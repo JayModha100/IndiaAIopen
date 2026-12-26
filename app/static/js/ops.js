@@ -253,7 +253,7 @@
     status(el("detail-status"), ship, conv);
     const chat = conv.channel === "web_chat";
     el("open-chat-link").hidden = !chat;
-    el("open-chat-link").href = "/chat?conversation_id=" + encodeURIComponent(conv.id) + "&v=3";
+    el("open-chat-link").href = "/chat?conversation_id=" + encodeURIComponent(conv.id) + "&v=4";
     const stopped = conv.opted_out || ship.status === "opted_out";
     const closed = stopped || TERMINAL_STATES.has(conv.state) || !chat;
     const owned = conv.human_takeover;
@@ -264,6 +264,7 @@
     const pending = pendingActions.has(conv.id);
     takeover.disabled = closed || pending;
     el("reminder-btn").disabled = closed || owned || escalated || pending;
+    el("voice-call-btn").disabled = closed || pending;
     el("detail-banner").classList.toggle("blocked", Boolean(stopped));
     put("detail-banner", stopped ? "Customer opted out (STOP). Replies and reminders are disabled."
       : closed ? "This conversation is closed."
@@ -580,13 +581,14 @@
     if (pendingActions.has(id)) return;
     pendingActions.add(id);
     const input = el("ops-reply-input");
-    for (const control of ["takeover-btn", "reminder-btn", "ops-reply-submit", "ops-reply-input"]) {
+    for (const control of ["takeover-btn", "reminder-btn", "voice-call-btn", "ops-reply-submit", "ops-reply-input"]) {
       el(control).disabled = true;
     }
     ++detailRequest;
     let failure;
+    let result;
     try {
-      await apiFetch("/api/ops/conversations/" + encodeURIComponent(id) + "/" + action, {
+      result = await apiFetch("/api/ops/conversations/" + encodeURIComponent(id) + "/" + action, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload)
@@ -598,12 +600,16 @@
     pendingActions.delete(id);
     await refreshActiveView();
     if (failure && id === selectedConversationId) showError(failure.message);
+    else if (action === "voice-call" && result?.spoken_text && id === selectedConversationId) {
+      put("detail-banner", "Outbound Voice Call (" + (result.bcp47_lang || "en-IN") + "): " + result.spoken_text);
+    }
   }
 
   el("takeover-btn").addEventListener("click", () => {
     if (currentDetail) caseAction("takeover", { enabled: !currentDetail.conversation.human_takeover });
   });
   el("reminder-btn").addEventListener("click", () => caseAction("reminder"));
+  el("voice-call-btn").addEventListener("click", () => caseAction("voice-call", {}));
   el("ops-reply-form").addEventListener("submit", event => {
     event.preventDefault();
     const text = el("ops-reply-input").value.trim();

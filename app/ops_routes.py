@@ -54,6 +54,7 @@ from app.state_store import (
     upsert_shipment_from_ndr,
 )
 from app.tms_client import TMSClient, TMSClientError, TMSPermanentError
+from app.voice_fallback import handle_voice_input, start_outbound_voice_call
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,11 @@ class ChatStartRequest(BaseModel):
 
 class ChatMessageRequest(BaseModel):
     text: str
+
+
+class VoiceInputRequest(BaseModel):
+    dtmf: str | None = None
+    speech_text: str | None = None
 
 
 class WebhookNdrRequest(BaseModel):
@@ -686,6 +692,32 @@ def post_ops_reminder(
         }
 
 
+@router.post("/api/ops/conversations/{conversation_id}/voice-call")
+def post_ops_voice_call(
+    conversation_id: str,
+    request: Request,
+    _ops_user: str = Depends(require_ops_auth),
+) -> dict[str, Any]:
+    """Trigger an outbound IVR voice call prompt for an open or no-reply web_chat case."""
+    conv_uuid = _parse_uuid_or_404(conversation_id)
+    runtime_settings = get_runtime_settings(request)
+    session_factory = _get_session_factory(request)
+    with session_factory() as session:
+        conv, _ = authorize_ops_conversation(
+            session, conv_uuid, "read", runtime_settings
+        )
+        if conv.channel != "web_chat" or conv.tenant_fingerprint != ops_tenant(runtime_settings):
+            raise HTTPException(status_code=403, detail="Conversation access denied.")
+        result = start_outbound_voice_call(session, conv.id)
+        if result["call_status"] == "refused":
+            raise HTTPException(status_code=409, detail=result["spoken_text"])
+        session.refresh(conv)
+        return {
+            "conversation": serialize_conversation(conv),
+            **result,
+        }
+
+
 def _sweep_reminders_sync(
     session_factory: Any,
     runtime_settings: config_module.Settings,
@@ -1107,6 +1139,70 @@ async def post_customer_chat_message(
             "human_takeover": conv.human_takeover,
             "opted_out": conv.opted_out,
         }
+
+
+def _check_demo_voice_access(
+    session: Any, conv: Conversation, runtime_settings: config_module.Settings
+) -> None:
+    if conv.channel != "demo":
+        return
+    try:
+        key = decrypt_eval_credential(conv.eval_tms_api_key, conv, runtime_settings)
+    except EvalCredentialExpiredError:
+        key = None
+    if not key or compute_api_key_fingerprint(key) != conv.tenant_fingerprint:
+        raise HTTPException(status_code=410, detail="Demo session expired. Start a new demo.")
+
+
+@router.post("/api/chat/{conversation_id}/voice/start")
+def start_customer_voice_call(
+    conversation_id: str,
+    request: Request,
+) -> dict[str, Any]:
+    """Start an interactive outbound IVR voice session for a customer conversation."""
+    conv_uuid = _parse_uuid_or_404(conversation_id)
+    session_factory = _get_session_factory(request)
+    runtime_settings = get_runtime_settings(request)
+    with session_factory() as session:
+        conv, _ = authorize_public_chat_conversation(
+            session, conv_uuid, runtime_settings
+        )
+        _check_demo_voice_access(session, conv, runtime_settings)
+        result = start_outbound_voice_call(session, conv.id)
+        if result["call_status"] == "refused":
+            raise HTTPException(status_code=409, detail=result["spoken_text"])
+        return result
+
+
+@router.post("/api/chat/{conversation_id}/voice/input")
+async def post_customer_voice_input(
+    conversation_id: str,
+    payload: VoiceInputRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Process customer DTMF keypress or speech transcript in the voice IVR."""
+    conv_uuid = _parse_uuid_or_404(conversation_id)
+    session_factory = _get_session_factory(request)
+    runtime_settings = get_runtime_settings(request)
+    with session_factory() as session:
+        conv, _ = authorize_public_chat_conversation(
+            session, conv_uuid, runtime_settings
+        )
+        session.info["runtime_settings"] = runtime_settings
+        _check_demo_voice_access(session, conv, runtime_settings)
+        tms_client = _get_tms_client(request)
+        llm_client = _get_llm_client(request)
+        result = await handle_voice_input(
+            session,
+            tms_client,
+            llm_client,
+            conv.id,
+            dtmf=payload.dtmf,
+            speech_text=payload.speech_text,
+        )
+        if result["call_status"] == "refused":
+            raise HTTPException(status_code=409, detail=result["spoken_text"])
+        return result
 
 
 # --- Webhook Endpoint (/api/webhooks/ndr) ---

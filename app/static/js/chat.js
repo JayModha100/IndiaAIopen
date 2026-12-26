@@ -59,7 +59,7 @@
     clearTimeout(timer);
     revision++;
     currentId = null;
-    el("start-panel").hidden = el("chat-panel").hidden = el("new-demo-btn").hidden = true;
+    el("start-panel").hidden = el("chat-panel").hidden = el("new-demo-btn").hidden = el("voice-call-open-btn").hidden = true;
     el("opening").hidden = el("retry-chat").hidden = false;
     show("opening-message", message);
   }
@@ -83,7 +83,7 @@
     rememberCase(id);
     el("opening").hidden = true;
     el("start-panel").hidden = Boolean(id);
-    el("chat-panel").hidden = el("new-demo-btn").hidden = !id;
+    el("chat-panel").hidden = el("new-demo-btn").hidden = el("voice-call-open-btn").hidden = !id;
   }
 
   function schedule() {
@@ -151,6 +151,7 @@
     const stopped = conv.opted_out || status === "opted_out";
     const awaitingOpsEscalation = conv.state === "escalated_ops" && !conv.human_takeover;
     closed = stopped || TERMINAL_STATES.has(conv.state) || (demo && awaitingOpsEscalation);
+    el("voice-call-open-btn").disabled = closed;
     el("chat-send-form").hidden = closed || awaitingOpsEscalation;
     el("again").hidden = !closed;
     show("chat-status-notice", stopped ? "Opted out. No more messages will be sent for this customer."
@@ -275,4 +276,187 @@
   el("retry-chat").addEventListener("click", () => launch(linkedId()));
   if (linkedId() !== null) launch(linkedId());
   else switchCase(null);
+
+  // Outbound Voice Call IVR Modal
+  const voiceModal = el("voice-modal");
+  const voiceTranscript = el("voice-transcript");
+  const voiceOptions = el("voice-options");
+  const voiceMicBtn = el("voice-mic-btn");
+  const voiceMuteBtn = el("voice-mute-btn");
+  const SpeechRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+  let voiceMuted = false;
+  let voiceBusy = false;
+  let voiceCompleted = false;
+  let voiceLastSpoken = "";
+  let voiceLastLang = "en-IN";
+  let voiceRec = null;
+
+  if (!SpeechRecognitionCtor) {
+    voiceMicBtn.hidden = true;
+  }
+
+  function speakLine(text, bcp47Lang) {
+    voiceLastSpoken = text || "";
+    voiceLastLang = bcp47Lang || "en-IN";
+    if (voiceMuted || !text || !("speechSynthesis" in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(text);
+      utter.lang = voiceLastLang;
+      window.speechSynthesis.speak(utter);
+    } catch {
+      // Fallback cleanly to visual transcript when speech synthesis fails.
+    }
+  }
+
+  function stopSpeechIO() {
+    if ("speechSynthesis" in window) {
+      try { window.speechSynthesis.cancel(); } catch {}
+    }
+    if (voiceRec) {
+      try { voiceRec.abort(); } catch {}
+      voiceRec = null;
+      voiceMicBtn.textContent = "Speak";
+    }
+  }
+
+  function addVoiceLine(role, text) {
+    if (!text) return;
+    const row = document.createElement("div");
+    row.className = role === "user" ? "voice-line user" : "voice-line";
+    const who = document.createElement("b");
+    who.textContent = role === "user" ? "You" : "Voice IVR";
+    const body = document.createElement("div");
+    body.textContent = text;
+    row.append(who, body);
+    voiceTranscript.appendChild(row);
+    voiceTranscript.scrollTop = voiceTranscript.scrollHeight;
+  }
+
+  function setVoiceBusy(on) {
+    voiceBusy = on;
+    voiceModal.querySelectorAll(".dtmf-btn").forEach(btn => { btn.disabled = on; });
+    voiceMicBtn.disabled = on;
+  }
+
+  function renderVoiceTurn(data, userEcho) {
+    if (userEcho) addVoiceLine("user", userEcho);
+    addVoiceLine("agent", data.spoken_text);
+    el("voice-meta").textContent = [data.bcp47_lang || "en-IN", data.call_status === "completed" ? "Completed" : "Connected"].join(" · ");
+    voiceOptions.replaceChildren();
+    for (const opt of data.menu_options || []) {
+      const tag = document.createElement("span");
+      tag.textContent = opt.dtmf + ": " + opt.label;
+      voiceOptions.appendChild(tag);
+    }
+    const completed = data.call_status === "completed" || data.stage === "completed";
+    voiceCompleted = completed;
+    voiceModal.querySelectorAll(".dtmf-btn").forEach(btn => { btn.disabled = completed; });
+    if (SpeechRecognitionCtor) voiceMicBtn.hidden = completed;
+    speakLine(data.spoken_text, data.bcp47_lang);
+  }
+
+  async function syncMainChatAfterVoice() {
+    if (!currentId) return;
+    try {
+      render(await request(path()));
+    } catch {}
+  }
+
+  async function openVoiceCall() {
+    if (!currentId || closed || voiceBusy) return;
+    voiceCompleted = false;
+    voiceTranscript.replaceChildren();
+    voiceOptions.replaceChildren();
+    show("voice-error", "");
+    el("voice-meta").textContent = "Connecting…";
+    if (SpeechRecognitionCtor) voiceMicBtn.hidden = false;
+    setVoiceBusy(true);
+    if (!voiceModal.open) voiceModal.showModal();
+    try {
+      const data = await request(path() + "/voice/start", {});
+      renderVoiceTurn(data, "");
+    } catch (err) {
+      voiceCompleted = true;
+      show("voice-error", err.status === 409 ? "This conversation cannot receive outbound voice calls." : err.message);
+      el("voice-meta").textContent = "Unavailable";
+      voiceModal.querySelectorAll(".dtmf-btn").forEach(btn => { btn.disabled = true; });
+      voiceMicBtn.hidden = true;
+    } finally {
+      voiceBusy = false;
+      voiceMicBtn.disabled = false;
+    }
+  }
+
+  async function sendVoiceInput(payload, echo) {
+    if (!currentId || voiceBusy || voiceCompleted) return;
+    show("voice-error", "");
+    setVoiceBusy(true);
+    try {
+      const data = await request(path() + "/voice/input", payload);
+      renderVoiceTurn(data, echo);
+      await syncMainChatAfterVoice();
+    } catch (err) {
+      show("voice-error", err.message || "Voice input failed.");
+      voiceModal.querySelectorAll(".dtmf-btn").forEach(btn => { btn.disabled = voiceCompleted; });
+    } finally {
+      voiceBusy = false;
+      voiceMicBtn.disabled = false;
+    }
+  }
+
+  el("voice-call-open-btn").addEventListener("click", openVoiceCall);
+  el("voice-replay-btn").addEventListener("click", () => speakLine(voiceLastSpoken, voiceLastLang));
+  voiceMuteBtn.addEventListener("click", () => {
+    voiceMuted = !voiceMuted;
+    voiceMuteBtn.setAttribute("aria-pressed", String(voiceMuted));
+    voiceMuteBtn.textContent = voiceMuted ? "Unmute" : "Mute";
+    if (voiceMuted && "speechSynthesis" in window) {
+      try { window.speechSynthesis.cancel(); } catch {}
+    }
+  });
+  voiceModal.querySelectorAll(".dtmf-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      if (btn.disabled) return;
+      const digit = btn.dataset.dtmf;
+      sendVoiceInput({ dtmf: digit }, "Pressed " + digit);
+    });
+  });
+  voiceMicBtn.addEventListener("click", () => {
+    if (!SpeechRecognitionCtor || voiceBusy) return;
+    if (voiceRec) {
+      stopSpeechIO();
+      return;
+    }
+    const rec = new SpeechRecognitionCtor();
+    voiceRec = rec;
+    rec.lang = voiceLastLang || "en-IN";
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    voiceMicBtn.textContent = "Listening…";
+    rec.onresult = event => {
+      const transcript = event.results?.[0]?.[0]?.transcript?.trim();
+      voiceRec = null;
+      voiceMicBtn.textContent = "Speak";
+      if (transcript) sendVoiceInput({ speech_text: transcript }, transcript);
+    };
+    rec.onerror = () => {
+      voiceRec = null;
+      voiceMicBtn.textContent = "Speak";
+    };
+    rec.onend = () => {
+      voiceRec = null;
+      voiceMicBtn.textContent = "Speak";
+    };
+    rec.start();
+  });
+  el("voice-end-btn").addEventListener("click", () => {
+    stopSpeechIO();
+    if (voiceModal.open) voiceModal.close();
+    syncMainChatAfterVoice();
+  });
+  voiceModal.addEventListener("close", () => {
+    stopSpeechIO();
+    syncMainChatAfterVoice();
+  });
 })();

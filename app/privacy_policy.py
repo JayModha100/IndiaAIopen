@@ -212,6 +212,77 @@ _PREMATURE_COMPLETION_RE = re.compile(
 )
 
 
+def _has_unsafe_pii_text(
+    clean: str,
+    *,
+    known_phones: Iterable[str] = (),
+    known_addresses: Iterable[str] = (),
+    awb: str | None = None,
+) -> bool:
+    if _PLACEHOLDER.search(clean) or _contains_known(clean, known_addresses):
+        return True
+
+    # Strip known AWB and valid ISO calendar dates (YYYY-MM-DD) before digit/phone
+    # inspection so AWBs and delivery dates are not misclassified as phone numbers.
+    no_awb = clean
+    if isinstance(awb, str) and awb.strip():
+        no_awb = re.sub(re.escape(awb.strip()), " [AWB] ", no_awb, flags=re.I)
+    no_dates = _ISO_CALENDAR_DATE_RE.sub(" ", no_awb)
+
+    phones = tuple(known_phones)
+    digits = re.sub(r"\D", "", no_dates)
+    return (
+        _contains_known(no_dates, phones)
+        or any(
+            re.sub(r"\D", "", p)[-10:] in digits
+            for p in phones
+            if isinstance(p, str) and len(re.sub(r"\D", "", p)) >= 7
+        )
+        or (len(digits) >= 6 and next(iter(phonenumbers.PhoneNumberMatcher(no_dates, "IN")), None) is not None)
+        or bool(_PHONE.search(no_dates))
+        or _spoken_phone(no_dates)
+    )
+
+
+def _has_unauthorized_promise(clean: str) -> bool:
+    for raw_clause in _CLAUSE_SPLIT_RE.split(clean):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        if _UNCONDITIONAL_PROMISE_RE.search(clause):
+            return True
+        term_match = _PROMISE_TERM_RE.search(clause)
+        if term_match:
+            neg_match = _NEGATED_PROMISE_PREFIX_RE.search(clause)
+            if neg_match is None or neg_match.start() > term_match.start():
+                return True
+    return False
+
+
+def is_safe_voice_prompt(
+    text: str | None,
+    *,
+    known_phones: Iterable[str] = (),
+    known_addresses: Iterable[str] = (),
+    awb: str | None = None,
+    max_chars: int = 600,
+) -> bool:
+    """Return True when spoken IVR text is concise, free of PII, and promise-free."""
+    if not isinstance(text, str):
+        return False
+    clean = _normalize(text).strip()
+    if not clean or len(clean) > max_chars:
+        return False
+    if _has_unsafe_pii_text(
+        clean,
+        known_phones=known_phones,
+        known_addresses=known_addresses,
+        awb=awb,
+    ):
+        return False
+    return not _has_unauthorized_promise(clean)
+
+
 def is_safe_llm_reply(
     reply_text: str | None,
     *,
@@ -232,30 +303,17 @@ def is_safe_llm_reply(
         return False
     if not allow_completion_claims and _PREMATURE_COMPLETION_RE.search(clean):
         return False
-    if _PLACEHOLDER.search(clean) or _contains_known(clean, known_addresses):
+    if _has_unsafe_pii_text(
+        clean,
+        known_phones=known_phones,
+        known_addresses=known_addresses,
+        awb=awb,
+    ):
         return False
 
-    # Strip known AWB and valid ISO calendar dates (YYYY-MM-DD) before digit/phone
-    # inspection so AWBs and delivery dates are not misclassified as phone numbers.
     no_awb = clean
     if isinstance(awb, str) and awb.strip():
         no_awb = re.sub(re.escape(awb.strip()), " [AWB] ", no_awb, flags=re.I)
-    no_dates = _ISO_CALENDAR_DATE_RE.sub(" ", no_awb)
-
-    phones = tuple(known_phones)
-    digits = re.sub(r"\D", "", no_dates)
-    if (
-        _contains_known(no_dates, phones)
-        or any(
-            re.sub(r"\D", "", p)[-10:] in digits
-            for p in phones
-            if isinstance(p, str) and len(re.sub(r"\D", "", p)) >= 7
-        )
-        or (len(digits) >= 6 and next(iter(phonenumbers.PhoneNumberMatcher(no_dates, "IN")), None) is not None)
-        or bool(_PHONE.search(no_dates))
-        or _spoken_phone(no_dates)
-    ):
-        return False
 
     from app.pii import extract_address_fields
 
@@ -263,19 +321,7 @@ def is_safe_llm_reply(
     if parsed.line1 or parsed.pincode:
         return False
 
-    for raw_clause in _CLAUSE_SPLIT_RE.split(clean):
-        clause = raw_clause.strip()
-        if not clause:
-            continue
-        if _UNCONDITIONAL_PROMISE_RE.search(clause):
-            return False
-        term_match = _PROMISE_TERM_RE.search(clause)
-        if term_match:
-            neg_match = _NEGATED_PROMISE_PREFIX_RE.search(clause)
-            if neg_match is None or neg_match.start() > term_match.start():
-                return False
-
-    return True
+    return not _has_unauthorized_promise(clean)
 
 
 # Only application-defined audit fields can enter the timeline. No caller-supplied
@@ -299,6 +345,11 @@ _SUMMARIES = {
     "llm_failed": "Gemini unavailable, local fallback used",
     "reminder_sent": "No-reply reminder sent",
     "escalated_ops": "Escalated to Ops",
+    "voice_call_queued": "Outbound voice call queued",
+    "voice_call_started": "Outbound voice call started",
+    "voice_dtmf_received": "Voice IVR keypad input received",
+    "voice_speech_received": "Voice speech input received",
+    "voice_call_completed": "Outbound voice call completed",
 }
 ALLOWED_OBJECTION_TAGS = frozenset({
     "not_home", "out_of_town", "busy_slot", "wrong_address", "cash_not_ready",
@@ -328,6 +379,9 @@ _ENUMS = {
     "payment_mode": {"COD", "prepaid", "PREPAID"},
     "shipment_status": {"rescued", "rto_confirmed", "opted_out", "escalated_ops"},
     "question_topic": ALLOWED_QUESTION_TOPICS,
+    "bcp47_lang": {"en-IN", "hi-IN", "ta-IN"},
+    "dtmf": {"1", "2", "3", "9"},
+    "voice_stage": {"main", "slot_menu", "confirming", "completed", "refused"},
 }
 
 

@@ -17,10 +17,12 @@ from app.ledger import compute_api_key_fingerprint
 from app.models import Conversation, DeliveryAttempt, Message, PhoneOptOut, Shipment, TimelineEvent
 from app.state_store import (
     CLOSED_CONVERSATION_STATES,
+    RESOLVED_SHIPMENT_STATUSES,
     CustomerOptedOutError,
     TenantMismatchError,
     _normalize_phone,
     add_message,
+    append_timeline_event,
     create_conversation,
     is_phone_opted_out,
     upsert_shipment_from_ndr,
@@ -351,5 +353,33 @@ def sweep_no_reply_reminders(
                 session.refresh(conv)
                 if conv.state == "escalated_ops":
                     escalated += 1
+                    ship = session.get(Shipment, conv.awb)
+                    already_queued = (
+                        session.query(TimelineEvent.id)
+                        .filter(
+                            TimelineEvent.conversation_id == conv.id,
+                            TimelineEvent.event_type == "voice_call_queued",
+                        )
+                        .first()
+                    )
+                    if (
+                        already_queued is None
+                        and not conv.opted_out
+                        and ship is not None
+                        and ship.status not in RESOLVED_SHIPMENT_STATUSES
+                        and not is_phone_opted_out(
+                            session,
+                            ship.customer_phone,
+                            tenant_fingerprint=conv.tenant_fingerprint,
+                        )
+                    ):
+                        append_timeline_event(
+                            session,
+                            awb=conv.awb,
+                            event_type="voice_call_queued",
+                            summary="Outbound voice call queued",
+                            conversation_id=conv.id,
+                            metadata={"reason": "no_reply"},
+                        )
 
     return {"reminded": reminded, "escalated": escalated}
