@@ -49,7 +49,7 @@ from app.state_store import (
 )
 from app.tms_client import TMSClient, TMSClientError
 from app.writeback_service import execute_writeback
-from app.validators import get_valid_reattempt_dates, validate_reattempt
+from app.validators import find_natural_dates, get_valid_reattempt_dates, validate_reattempt
 
 logger = logging.getLogger(__name__)
 
@@ -222,6 +222,21 @@ _PURE_AFFIRMATIONS = frozenset(
         "yes correct",
         "yes that is correct",
         "yes thats correct",
+        "yes book it",
+        "yeah book it",
+        "yes confirm",
+        "yes confirm it",
+        "yes do it",
+        "ok do it",
+        "okay do it",
+        "please book it",
+        "book it",
+        "confirm it",
+        "go ahead and book",
+        "go ahead book it",
+        "haan book kar do",
+        "haan book karo",
+        "theek hai kar do",
         "haan bilkul",
         "हाँ बिल्कुल",
         "ஆம் சரிதான்",
@@ -302,18 +317,39 @@ _ACTION_AFFIRMATIONS = {
 _PURE_NEGATIONS = frozenset(
     {
         "no",
+        "no wait",
+        "wait",
+        "hold on",
+        "don't",
+        "dont",
+        "do not",
+        "not yet",
+        "never mind",
+        "nevermind",
         "nope",
         "nahi",
+        "ruko",
+        "ek minute",
+        "abhi nahi",
         "no thanks",
         "wrong",
         "galat",
         "not correct",
         "incorrect",
         "नहीं",
+        "रुको",
+        "अभी नहीं",
         "गलत",
         "இல்லை",
+        "காத்திருங்கள்",
         "தவறு",
     }
+)
+_PENDING_HESITATION_RE = re.compile(
+    r"(?:^|\b)(?:no\s+wait|hold\s+on|not\s+yet|never\s*mind|don['’]?t|do\s+not|"
+    r"cancel\s+that|stop\s+wait|ruko|ek\s+minute|abhi\s+nahi)(?:\b|$)"
+    r"|रुको|अभी\s*नहीं|காத்திருங்கள்",
+    re.IGNORECASE,
 )
 
 _CORRECTION_CONJUNCTION_RE = re.compile(
@@ -322,8 +358,8 @@ _CORRECTION_CONJUNCTION_RE = re.compile(
 )
 _DATE_NEGATION_RE = re.compile(
     r"(?:"
-    r"\bnot\s+(?:today|tomorrow|aaj|kal|parso|day\s+after\s+tomorrow)\b"
-    r"|\b(?:today|tomorrow|aaj|kal|parso)\s+(?:nahi|mat|not)\b"
+    r"\bnot\s+(?:today|tomorrow|tmrw|tomrw|aaj|kal|parso|day\s+after\s+tomorrow)\b"
+    r"|\b(?:today|tomorrow|tmrw|tomrw|aaj|kal|parso)\s+(?:nahi|mat|not)\b"
     r"|(?:आज|कल|परसों)\s*नहीं"
     r"|(?:இன்று|நாளை\s+மறுநாள்|நாளை)\s*இல்லை"
     r")",
@@ -336,7 +372,7 @@ _DATE_OFFSET_PATTERNS: list[tuple[re.Pattern[str], int]] = [
     (re.compile(r"\bparso\b", re.IGNORECASE), 2),
     (re.compile(r"परसों"), 2),
     (re.compile(r"நாளை\s+மறுநாள்"), 2),
-    (re.compile(r"\btomorrow\b", re.IGNORECASE), 1),
+    (re.compile(r"\b(?:tomorrow|tmrw|tomrw)\b", re.IGNORECASE), 1),
     (re.compile(r"\bkal\b", re.IGNORECASE), 1),
     (re.compile(r"कल"), 1),
     (re.compile(r"நாளை"), 1),
@@ -516,7 +552,11 @@ def _is_no_promise_request(text: str) -> bool:
 
 
 def _normalize_confirmation_text(text: str) -> str:
-    cleaned = re.sub(r"[.!?,।\"]+", " ", text).replace("’", "").replace("'", "").strip().lower()
+    cleaned = (
+        re.sub(r"[^\w\s\u0900-\u097F\u0B80-\u0BFF]+", " ", text.replace("’", "").replace("'", ""))
+        .strip()
+        .lower()
+    )
     return re.sub(r"\s+", " ", cleaned)
 
 
@@ -531,7 +571,7 @@ def _is_rto_affirmation(text: str) -> bool:
 def _is_pure_affirmation(text: str, *, pending_action_type: str | None = None) -> bool:
     if not isinstance(text, str) or not text.strip():
         return False
-    if _CORRECTION_CONJUNCTION_RE.search(text):
+    if _CORRECTION_CONJUNCTION_RE.search(text) or _PENDING_HESITATION_RE.search(text):
         return False
     cleaned = _normalize_confirmation_text(text)
     if cleaned in _PURE_AFFIRMATIONS:
@@ -540,9 +580,23 @@ def _is_pure_affirmation(text: str, *, pending_action_type: str | None = None) -
 
 
 def _is_pure_negation(text: str) -> bool:
-    cleaned = re.sub(r"[.!?,।'\"]+", "", text).strip().lower()
-    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = _normalize_confirmation_text(text)
     return cleaned in _PURE_NEGATIONS
+
+
+def _is_pending_negation_or_hesitation(text: str) -> bool:
+    """Detect explicit negation or hesitation while an action is awaiting confirmation."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if _is_pure_negation(text):
+        return True
+    if _PENDING_HESITATION_RE.search(text):
+        return True
+    # Catch leading "no ..." / "nahi ..." rejections unless phrased as a slot/date replacement ("no, evening instead") or "no problem"
+    if re.match(r"^(?:no|nahi)(?:\s|,|!|\.)+(?!problem\b|worries\b|issue\b)", text.strip(), re.IGNORECASE):
+        if not any(pat.search(text) for pat, _ in _SLOT_PATTERNS) and not _CORRECTION_CONJUNCTION_RE.search(text.lstrip("noNAHI ,.")):
+            return True
+    return False
 
 
 def _load_pending_action(conversation: Conversation) -> dict[str, Any] | None:
@@ -602,9 +656,11 @@ def _parse_deterministic_reattempt(
             masked = pat.sub(" ", masked)
 
     explicit_dates = _EXPLICIT_DATE_RE.findall(filtered_text)
-    if len(set(matched_offsets)) > 1 or len(set(explicit_dates)) > 1:
+    natural_dates = find_natural_dates(filtered_text, now_ist=now_ist)
+    calendar_dates = list(dict.fromkeys([*explicit_dates, *natural_dates]))
+    if len(set(matched_offsets)) > 1 or len(calendar_dates) > 1:
         return None, None, None, True
-    if matched_offsets and explicit_dates:
+    if matched_offsets and calendar_dates:
         return None, None, None, True
 
     matched_slots: list[str] = []
@@ -617,14 +673,20 @@ def _parse_deterministic_reattempt(
 
     date_str: str | None = None
     day_offset: int | None = None
-    if explicit_dates:
-        date_str = explicit_dates[0]
+    if calendar_dates:
+        date_str = calendar_dates[0]
     elif matched_offsets:
         day_offset = matched_offsets[0]
         date_str = (now_ist.date() + timedelta(days=day_offset)).isoformat()
 
     slot = matched_slots[0] if matched_slots else None
     return date_str, day_offset, slot, False
+
+
+_DATE_PUSHBACK_RE = re.compile(
+    r"\b(?:what\s+if|why|because|sunday|just\s+say|27th)\b",
+    re.IGNORECASE,
+)
 
 
 def _should_defer_to_llm_reasoning(
@@ -638,6 +700,9 @@ def _should_defer_to_llm_reasoning(
     has_reattempt_cue: bool,
     prepaid_hit: bool,
     rto_hit: bool,
+    date_str: str | None = None,
+    slot: str | None = None,
+    ist_now: datetime | None = None,
 ) -> bool:
     """Decide whether a turn benefits from full LLM reasoning rather than simple fast-paths."""
     if conversation.state == "awaiting_confirmation":
@@ -648,8 +713,13 @@ def _should_defer_to_llm_reasoning(
         return True
     if not (has_reattempt_cue or prepaid_hit or rto_hit):
         return True
-    if "?" in text:
+    if "?" in text or _DATE_PUSHBACK_RE.search(text):
         return True
+    if date_str and ist_now is not None:
+        try:
+            validate_reattempt(date_str, slot or "evening", now_ist=ist_now)
+        except ValueError:
+            return True
     return False
 
 
@@ -1103,7 +1173,36 @@ async def _handle_turn(
             if isinstance(pending_action, dict) and pending_action.get("action")
             else None
         )
-        if _is_pure_affirmation(text, pending_action_type=pending_type):
+        # Check explicit negation / hesitation FIRST so "No wait" / "Hold on" / "Don't" immediately clears pending_action.
+        if _is_pending_negation_or_hesitation(text):
+            _save_pending_action(conversation, None)
+            pending_action = None
+            conversation.state = "awaiting_info"
+            update_conversation_memory(
+                conversation.id,
+                memory,
+                preferred_date=None,
+                preferred_slot=None,
+            )
+            session.commit()
+            has_followup_action = bool(
+                has_addr_fields
+                or addr_intent_only
+                or _RTO_RE.search(text)
+                or _PREPAID_RE.search(text)
+                or any(p.search(text) for p, _ in _DATE_OFFSET_PATTERNS)
+                or find_natural_dates(text, now_ist=ist_now)
+                or _EXPLICIT_DATE_RE.search(text)
+                or _DATE_PUSHBACK_RE.search(text)
+            )
+            if not has_followup_action or not llm_configured:
+                return _save_agent_reply(
+                    session,
+                    conversation,
+                    detected_lang,
+                    templates.declined(detected_lang),
+                )
+        elif _is_pure_affirmation(text, pending_action_type=pending_type):
             if pending_type in {
                 "reattempt",
                 "address_update",
@@ -1129,56 +1228,45 @@ async def _handle_turn(
                 detected_lang,
                 templates.nothing_to_confirm(detected_lang),
             )
-
-        if _is_pure_negation(text):
-            _save_pending_action(conversation, None)
-            conversation.state = "awaiting_info"
-            session.commit()
-            return _save_agent_reply(
-                session,
-                conversation,
-                detected_lang,
-                templates.declined(detected_lang),
-            )
-
-        can_reason_over_pending = (
-            llm_configured
-            and not no_promise
-            and not phone_input
-            and not addr_intent_only
-            and not has_addr_fields
-            and not in_address_draft
-            and not _is_rto_affirmation(text)
-        )
-        if can_reason_over_pending:
-            defer_pending_to_llm = True
         else:
-            # Deterministic transition for offline mode / address switches
-            conversation.state = "awaiting_info"
-            if _is_rto_affirmation(text) or _RTO_RE.search(text):
-                _save_pending_action(conversation, None)
-                pending_action = None
-            elif pending_action and pending_action.get("action") == "reattempt":
-                # Keep date_str as draft in case correction only provides a new slot
-                pending_action = {
-                    "action": "reattempt_draft",
-                    "date_str": pending_action.get("date_str"),
-                    "slot": pending_action.get("slot"),
-                }
-                _save_pending_action(conversation, pending_action)
-            elif pending_action and pending_action.get("action") == "address_update":
-                pending_action = {
-                    "action": "address_draft",
-                    "line1": pending_action.get("line1"),
-                    "landmark": pending_action.get("landmark"),
-                    "pincode": pending_action.get("pincode"),
-                    "pincode_verified": pending_action.get("pincode_verified", False),
-                }
-                _save_pending_action(conversation, pending_action)
+            can_reason_over_pending = (
+                llm_configured
+                and not no_promise
+                and not phone_input
+                and not addr_intent_only
+                and not has_addr_fields
+                and not in_address_draft
+                and not _is_rto_affirmation(text)
+            )
+            if can_reason_over_pending:
+                defer_pending_to_llm = True
             else:
-                _save_pending_action(conversation, None)
-                pending_action = None
-            session.commit()
+                # Deterministic transition for offline mode / address switches
+                conversation.state = "awaiting_info"
+                if _is_rto_affirmation(text) or _RTO_RE.search(text):
+                    _save_pending_action(conversation, None)
+                    pending_action = None
+                elif pending_action and pending_action.get("action") == "reattempt":
+                    # Keep date_str as draft in case correction only provides a new slot
+                    pending_action = {
+                        "action": "reattempt_draft",
+                        "date_str": pending_action.get("date_str"),
+                        "slot": pending_action.get("slot"),
+                    }
+                    _save_pending_action(conversation, pending_action)
+                elif pending_action and pending_action.get("action") == "address_update":
+                    pending_action = {
+                        "action": "address_draft",
+                        "line1": pending_action.get("line1"),
+                        "landmark": pending_action.get("landmark"),
+                        "pincode": pending_action.get("pincode"),
+                        "pincode_verified": pending_action.get("pincode_verified", False),
+                    }
+                    _save_pending_action(conversation, pending_action)
+                else:
+                    _save_pending_action(conversation, None)
+                    pending_action = None
+                session.commit()
 
     # Correction 3: "Yes" with no pending action never writes
     if (
@@ -1315,6 +1403,9 @@ async def _handle_turn(
                 has_reattempt_cue=has_reattempt_cue,
                 prepaid_hit=prepaid_hit,
                 rto_hit=rto_hit,
+                date_str=date_str,
+                slot=slot,
+                ist_now=ist_now,
             )
         )
     )
@@ -1585,6 +1676,7 @@ async def _handle_turn(
                 detected_lang=detected_lang,
                 ist_now=ist_now,
                 live_snapshot_fetched=(live_tms_snapshot is not None),
+                raw_text=text,
             )
             mem_up = decision.memory_updates
             tl_meta: dict[str, Any] = {

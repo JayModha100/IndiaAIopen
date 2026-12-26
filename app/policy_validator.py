@@ -53,6 +53,14 @@ def _pick_safe_reply(
     return cleaned
 
 
+_HESITATION_NEGATION_RE = re.compile(
+    r"(?:^|\b)(?:no\s+wait|hold\s+on|not\s+yet|never\s*mind|don['’]?t|do\s+not|ruko|ek\s+minute|abhi\s+nahi)(?:\b|$)"
+    r"|^(?:wait)[.!?\s]*$"
+    r"|रुको|अभी\s*नहीं|காத்திருங்கள்",
+    re.IGNORECASE,
+)
+
+
 def validate_reasoning_decision(
     llm_res: LLMClassification,
     *,
@@ -63,6 +71,7 @@ def validate_reasoning_decision(
     detected_lang: str,
     ist_now: datetime,
     live_snapshot_fetched: bool = False,
+    raw_text: str = "",
 ) -> PolicyDecision:
     """Validate LLM reasoning outputs against business, IST, safety, and confirmation rules."""
     reply_lang = detected_lang
@@ -159,11 +168,18 @@ def validate_reasoning_decision(
 
     # 4. Handle explicit confirmation of an ALREADY staged pending action
     pending_type = pending_action.get("action") if isinstance(pending_action, dict) else None
+    hesitating = bool(raw_text and _HESITATION_NEGATION_RE.search(raw_text))
+    reattempt_matches_pending = pending_type != "reattempt" or (
+        (not llm_res.date_str or llm_res.date_str == pending_action.get("date_str"))
+        and (not llm_res.slot or llm_res.slot == pending_action.get("slot"))
+    )
     if (
         conversation.state == "awaiting_confirmation"
         and pending_type in {"reattempt", "address_update", "prepaid", "rto"}
         and confirming
         and not rejecting
+        and not hesitating
+        and reattempt_matches_pending
         and (
             llm_res.intent in {"confirm_yes", pending_type}
             or tool_call == f"execute_{pending_type}"
@@ -328,11 +344,18 @@ def validate_reasoning_decision(
                     memory_updates={**base_mem_updates, "preferred_date": cand_date},
                 )
             except ValueError:
+                fallback = templates.valid_dates_prompt(reply_lang, available_dates or all_valid)
+                reply = _pick_safe_reply(
+                    llm_res,
+                    fallback,
+                    shipment,
+                    allow_completion_claims=False,
+                )
                 return PolicyDecision(
                     outcome="reply",
                     next_conv_state="awaiting_info",
                     reply_lang=reply_lang,
-                    reply_text=templates.valid_dates_prompt(reply_lang, available_dates or all_valid),
+                    reply_text=reply,
                     pending_action=None,
                     update_pending=True,
                     memory_updates=base_mem_updates,
@@ -368,11 +391,18 @@ def validate_reasoning_decision(
                     },
                 )
             except ValueError:
+                fallback = templates.valid_dates_prompt(reply_lang, available_dates or all_valid)
+                reply = _pick_safe_reply(
+                    llm_res,
+                    fallback,
+                    shipment,
+                    allow_completion_claims=False,
+                )
                 return PolicyDecision(
                     outcome="reply",
                     next_conv_state="awaiting_info",
                     reply_lang=reply_lang,
-                    reply_text=templates.valid_dates_prompt(reply_lang, available_dates or all_valid),
+                    reply_text=reply,
                     pending_action=None,
                     update_pending=True,
                     memory_updates=base_mem_updates,

@@ -391,3 +391,142 @@ def test_eval_endpoints_preserve_contract_with_context_aware_reasoning(tmp_path)
                 setattr(main_module.app.state, k, v)
         reset_conversation_memory()
         eng.dispose()
+
+
+def test_pending_confirmation_hesitation_clears_and_natural_affirmations_execute(tmp_path) -> None:
+    from app.validators import parse_natural_date
+
+    reset_conversation_memory()
+    sat_now = datetime(2026, 12, 26, 11, 0, tzinfo=IST)
+    assert parse_natural_date("28th december", sat_now) == "2026-12-28"
+    assert parse_natural_date("28 dec", sat_now) == "2026-12-28"
+    assert parse_natural_date("dec 28", sat_now) == "2026-12-28"
+    assert parse_natural_date("december 28th", sat_now) == "2026-12-28"
+
+    eng = create_db_engine(f"sqlite:///{tmp_path / 'neg_aff.db'}")
+    init_db(eng)
+    sf = create_session_factory(eng)
+    posts: list[tuple[str, dict]] = []
+
+    def tms_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            body = json.loads(request.content.decode("utf-8"))
+            posts.append((request.url.path, body))
+            if request.url.path.endswith("/reattempt"):
+                return httpx.Response(
+                    200,
+                    json={"awb": "NEG1", "status": "REATTEMPT_SCHEDULED", "next_attempt": body, "opted_out": False},
+                )
+            return httpx.Response(200, json={"awb": "NEG1", "rto": True})
+        return httpx.Response(200, json={})
+
+    tms = TMSClient(api_key="k1", session_factory=sf, transport=httpx.MockTransport(tms_handler))
+
+    async def run() -> None:
+        async with tms:
+            with sf() as s:
+                upsert_shipment_from_ndr(s, _ndr_payload("NEG1", reason="CUSTOMER_REFUSED"), tenant_api_key="k1")
+                conv = create_conversation(s, "NEG1", language="en")
+
+                # 1a) Stage RTO, then say "No wait" -> 0 TMS writes, pending cleared
+                for hesitation in ("No wait", "Hold on", "Not yet", "Don't", "Never mind"):
+                    await handle_customer_message(s, tms, None, conv.id, "cancel it", now_ist=sat_now)
+                    s.refresh(conv)
+                    assert conv.state == "awaiting_confirmation"
+                    assert json.loads(conv.pending_action_json)["action"] == "rto"
+
+                    r_no = await handle_customer_message(s, tms, None, conv.id, hesitation, now_ist=sat_now)
+                    s.refresh(conv)
+                    assert posts == []
+                    assert conv.pending_action_json is None
+                    assert conv.state == "awaiting_info"
+                    assert "nothing was updated" in r_no[0].lower()
+
+                # 1b) Ordinal + month ("28th december evening confirm delivery") + natural "yeah book it"
+                r_ord = await handle_customer_message(
+                    s, tms, None, conv.id, "28th december evening confirm delivery", now_ist=sat_now
+                )
+                s.refresh(conv)
+                assert conv.state == "awaiting_confirmation"
+                staged = json.loads(conv.pending_action_json)
+                assert staged["action"] == "reattempt"
+                assert staged["date_str"] == "2026-12-28"
+                assert staged["slot"] == "evening"
+                assert "2026-12-28" in r_ord[0]
+                assert posts == []
+
+                r_yes = await handle_customer_message(s, tms, None, conv.id, "  yeah book it! ", now_ist=sat_now)
+                assert len(posts) == 1
+                assert posts[0][0] == "/v1/shipments/NEG1/reattempt"
+                assert posts[0][1]["date"] == "2026-12-28"
+                assert posts[0][1]["slot"] == "evening"
+                assert "2026-12-28" in r_yes[0]
+
+                # Test additional natural phrases ("yes confirm", "ok do it", "  Yes  ")
+                for idx, phrase in enumerate(("yes confirm", "ok do it", "  Yes  "), start=2):
+                    awb = f"AFF{idx}"
+                    upsert_shipment_from_ndr(s, _ndr_payload(awb), tenant_api_key="k1")
+                    c2 = create_conversation(s, awb, language="en")
+                    await handle_customer_message(s, tms, None, c2.id, "28 dec evening", now_ist=sat_now)
+                    await handle_customer_message(s, tms, None, c2.id, phrase, now_ist=sat_now)
+                    assert any(p[0] == f"/v1/shipments/{awb}/reattempt" for p in posts), phrase
+
+    try:
+        asyncio.run(run())
+    finally:
+        reset_conversation_memory()
+        eng.dispose()
+
+
+def test_saturday_ist_calendar_context_and_sunday_pushback_without_canned_loop(tmp_path) -> None:
+    reset_conversation_memory()
+    sat_now = datetime(2026, 12, 26, 14, 0, tzinfo=IST)
+    eng = create_db_engine(f"sqlite:///{tmp_path / 'sunday_ctx.db'}")
+    init_db(eng)
+    sf = create_session_factory(eng)
+    captured: list[dict] = []
+
+    def script(ctx: dict) -> dict:
+        msg = ctx["latest_customer_message"].lower()
+        biz = ctx["business_context"]
+        ship = ctx["shipment_context"]
+        assert biz["today_ist"] == "Saturday, 2026-12-26"
+        assert biz["tomorrow_ist"] == "Sunday, 2026-12-27 (Sunday — no deliveries allowed)"
+        assert "Monday, 2026-12-28" in biz["valid_dates_readable"]
+        assert "not currently out for delivery" in ship["ndr_status_summary"].lower()
+
+        if "tmrw" in msg or "27th" in msg or "sunday" in msg:
+            return {
+                "intent": "reattempt",
+                "tool_call": "none",
+                "language": "en",
+                "date_str": "2026-12-27",
+                "reply_text": "We can't deliver tomorrow because Sunday, 2026-12-27 has no courier operations. Would Monday, 2026-12-28 or Tuesday, 2026-12-29 work instead?",
+            }
+        return {"intent": "unclear", "tool_call": "none", "language": "en", "reply_text": "How can I assist?"}
+
+    tms = TMSClient(api_key="k1", session_factory=sf, transport=httpx.MockTransport(lambda r: httpx.Response(200, json={})))
+    llm = _gemini_responder(script, captured)
+
+    async def run() -> None:
+        async with tms:
+            with sf() as s:
+                upsert_shipment_from_ndr(s, _ndr_payload("SUN1"), tenant_api_key="k1")
+                conv = create_conversation(s, "SUN1", language="en")
+
+                for msg in (
+                    "What if I want it tmrw",
+                    "but tomorrow is 27th not 28th",
+                    "just say it that you can't because tomorrow is sunday",
+                ):
+                    replies = await handle_customer_message(s, tms, llm, conv.id, msg, now_ist=sat_now)
+                    assert "sunday" in replies[0].lower()
+                    assert "2026-12-28" in replies[0]
+                    assert replies[0] != templates.valid_dates_prompt("en", ["2026-12-26", "2026-12-28", "2026-12-29"])
+                assert len(captured) == 3
+
+    try:
+        asyncio.run(run())
+    finally:
+        reset_conversation_memory()
+        eng.dispose()

@@ -235,23 +235,25 @@ def is_safe_llm_reply(
     if _PLACEHOLDER.search(clean) or _contains_known(clean, known_addresses):
         return False
 
-    # Strip known AWB before digit/phone inspection so 7+ digit AWBs are not misclassified.
+    # Strip known AWB and valid ISO calendar dates (YYYY-MM-DD) before digit/phone
+    # inspection so AWBs and delivery dates are not misclassified as phone numbers.
     no_awb = clean
     if isinstance(awb, str) and awb.strip():
         no_awb = re.sub(re.escape(awb.strip()), " [AWB] ", no_awb, flags=re.I)
+    no_dates = _ISO_CALENDAR_DATE_RE.sub(" ", no_awb)
 
     phones = tuple(known_phones)
-    digits = re.sub(r"\D", "", no_awb)
+    digits = re.sub(r"\D", "", no_dates)
     if (
-        _contains_known(no_awb, phones)
+        _contains_known(no_dates, phones)
         or any(
             re.sub(r"\D", "", p)[-10:] in digits
             for p in phones
             if isinstance(p, str) and len(re.sub(r"\D", "", p)) >= 7
         )
-        or (len(digits) >= 6 and next(iter(phonenumbers.PhoneNumberMatcher(no_awb, "IN")), None) is not None)
-        or bool(_PHONE.search(no_awb))
-        or _spoken_phone(no_awb)
+        or (len(digits) >= 6 and next(iter(phonenumbers.PhoneNumberMatcher(no_dates, "IN")), None) is not None)
+        or bool(_PHONE.search(no_dates))
+        or _spoken_phone(no_dates)
     ):
         return False
 

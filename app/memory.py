@@ -431,6 +431,24 @@ def _sanitize_courier_remark(remark: str | None, phones: list[str], addrs: list[
     return cleaned if reason is None else None
 
 
+def _describe_ndr_status(reason_code: str, shipment_status: str | None) -> str:
+    reasons = {
+        "CUSTOMER_NOT_REACHABLE": "Delivery attempt failed because customer was unreachable — NOT currently out for delivery",
+        "ADDRESS_ISSUE": "Delivery attempt failed due to an address issue — NOT currently out for delivery",
+        "FUTURE_DELIVERY_REQUESTED": "Delivery is on hold for a customer-requested future date — NOT currently out for delivery",
+        "COD_NOT_READY": "Delivery attempt failed because COD cash was not ready — NOT currently out for delivery",
+        "CUSTOMER_REFUSED": "Delivery attempt was marked as refused at delivery — NOT currently out for delivery",
+    }
+    if shipment_status == "rescued":
+        return "Shipment has already been updated for rescue/resolution"
+    if shipment_status == "rto_confirmed":
+        return "Return to origin (RTO) has been confirmed"
+    return reasons.get(
+        reason_code,
+        "Previous delivery attempt failed — NOT currently out for delivery",
+    )
+
+
 def build_agent_context(
     session: Session,
     conversation: Conversation,
@@ -458,6 +476,17 @@ def build_agent_context(
 
     valid_dates = get_valid_reattempt_dates(now_ist)
     available_dates = [d for d in valid_dates if d not in set(memory.unavailable_dates)]
+    today_date = now_ist.date()
+    tomorrow_date = today_date + timedelta(days=1)
+    today_ist = today_date.strftime("%A, %Y-%m-%d")
+    tomorrow_ist = (
+        f"{tomorrow_date.strftime('%A, %Y-%m-%d')} (Sunday — no deliveries allowed)"
+        if tomorrow_date.weekday() == 6
+        else tomorrow_date.strftime("%A, %Y-%m-%d")
+    )
+    valid_dates_readable = [
+        datetime.strptime(d, "%Y-%m-%d").strftime("%A, %Y-%m-%d") for d in valid_dates
+    ]
 
     permitted_ops = ["reattempt", "address_update", "rto", "opt_out", "escalate_ops"]
     if str(shipment.payment_mode or "COD").upper() == "COD":
@@ -492,6 +521,7 @@ def build_agent_context(
         "cod_amount_inr": shipment.cod_amount,
         "items": items,
         "shipment_status": shipment.status,
+        "ndr_status_summary": _describe_ndr_status(shipment.reason_code, shipment.status),
         "outcome_action": shipment.outcome_action,
         "address_corrected": bool(shipment.address_corrected),
         "permitted_operations": permitted_ops,
@@ -520,7 +550,10 @@ def build_agent_context(
         },
         "business_context": {
             "supported_languages": ["en", "hinglish", "hi", "ta"],
+            "today_ist": today_ist,
+            "tomorrow_ist": tomorrow_ist,
             "valid_ist_dates": valid_dates,
+            "valid_dates_readable": valid_dates_readable,
             "suggested_available_dates": available_dates,
             "valid_slots": ["morning", "afternoon", "evening"],
             "same_day_slot_cutoffs_ist": {"morning": "12:00", "afternoon": "17:00", "evening": "20:00"},
