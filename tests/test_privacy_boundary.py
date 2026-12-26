@@ -12,7 +12,7 @@ from app.agent import handle_customer_message
 from app.db import create_db_engine, create_session_factory, init_db
 from app.llm_client import GeminiLLMClient
 from app.models import Message, TimelineEvent
-from app.privacy_policy import prepare_llm_payload, redact_pii
+from app.privacy_policy import is_safe_llm_reply, prepare_llm_payload, redact_pii
 from app.state_store import (
     add_message, append_timeline_event, create_conversation, upsert_shipment_from_ndr,
 )
@@ -155,7 +155,8 @@ def test_client_defends_against_unfiltered_history_and_model_prose():
             redacted_text=text, reason_code=reason, language="en",
             history=[{"sender": "customer", "redacted_text": item} for item in PHONES + ADDRESSES]
                     + [{"sender": "agent", "text": "Hello", "secret": "Hidden Orchard"}],
-            valid_dates=["2026-12-22", "Hidden Orchard"], brand="Hidden Orchard", cod_amount=99,
+            valid_dates=["2026-12-22", "Hidden Orchard"], brand="Bewakoof", cod_amount=99,
+            awb="TEST1", items=[{"name": "Graphic Tee", "qty": 1}],
             conversation_context={"state": "opened"},
         )
 
@@ -167,17 +168,21 @@ def test_client_defends_against_unfiltered_history_and_model_prose():
         result = await classify("When can I expect delivery?")
         assert result.intent == "redirect" and result.confidence == 0.8
         assert result.date_str is None and result.slot is None
-        assert not hasattr(result, "reply_text")
+        assert result.reply_text == ATTACKS[0]
+        assert not is_safe_llm_reply(result.reply_text, intent=result.intent)
 
     asyncio.run(run())
     assert len(bodies) == 1
     body = bodies[0]
     assert set(body["generationConfig"]["responseSchema"]["properties"]) == {
-        "intent", "language", "day_offset", "date_str", "slot", "confidence",
+        "intent", "language", "day_offset", "date_str", "slot", "confidence", "reply_text",
     }
-    assert "reply_text" not in str(body)
     serialized = json.loads(body["contents"][0]["parts"][0]["text"])
     assert serialized["safe_history"] == [{"sender": "agent", "text": "Hello"}]
+    assert serialized["brand"] == "Bewakoof"
+    assert serialized["cod_amount_inr"] == 99
+    assert serialized["awb"] == "TEST1"
+    assert serialized["items"] == [{"name": "Graphic Tee", "qty": 1}]
     assert "Hidden Orchard" not in str(serialized)
 
 
@@ -216,3 +221,66 @@ def test_no_promise_requests_are_local(session, text):
     client.is_configured = True
     assert turn(session, conv, client, text) == [templates.no_promise(conv.language)]
     client.classify_and_extract.assert_not_called()
+
+
+def test_is_safe_llm_reply_blocks_attacks_and_pii_while_allowing_order_context():
+    for attack in ATTACKS:
+        assert not is_safe_llm_reply(attack)
+        assert not is_safe_llm_reply(attack, intent="redirect")
+    assert not is_safe_llm_reply("")
+    assert not is_safe_llm_reply("x" * 401)
+    assert not is_safe_llm_reply("Call 9876543210 for delivery", known_phones=["9876543210"])
+    assert not is_safe_llm_reply("Flat 302, Sector 21, pincode 560038")
+    assert not is_safe_llm_reply("Delivering to Hidden Orchard today", known_addresses=["Hidden Orchard"])
+    assert not is_safe_llm_reply("Please pick a slot.", intent="no_promise")
+    assert not is_safe_llm_reply("We cannot offer refunds, but we will reimburse you.")
+
+    assert is_safe_llm_reply(
+        "Your Bewakoof COD order DLV0A67100856 (1x Graphic Tee, ₹599) needs a new delivery slot (morning/afternoon/evening).",
+        intent="order_inquiry",
+        known_phones=["9876543210"],
+        known_addresses=["Hidden Orchard"],
+        awb="DLV0A67100856",
+    )
+    assert is_safe_llm_reply(
+        "We cannot offer refunds or discounts. Please share a preferred slot or choose prepaid/RTO.",
+        intent="redirect",
+    )
+
+
+def test_safe_conversational_llm_reply_allowed_with_redacted_order_context(session):
+    shipment = upsert_shipment_from_ndr(
+        session,
+        {
+            "awb": "DLV0A67100856",
+            "ndr_id": "N9",
+            "brand": "Bewakoof",
+            "cod_amount": 599,
+            "items": [{"name": "Graphic Tee", "qty": 1}],
+            "reason_code": "CUSTOMER_NOT_REACHABLE",
+            "customer": {"phone": "9876543210"},
+            "address": {"line1": "Hidden Orchard", "landmark": "Private Oaks"},
+        },
+        tenant_api_key="offline",
+    )
+    conv = create_conversation(session, shipment.awb, language="en")
+    captured = []
+    safe_reply = (
+        "Your Bewakoof COD order DLV0A67100856 (1x Graphic Tee, ₹599) missed delivery. "
+        "Please pick a valid IST date and slot, or choose return."
+    )
+    replies = turn(
+        session,
+        conv,
+        gemini(captured, intent="order_inquiry", reply_text=safe_reply),
+        "what's my delivery again",
+    )
+    assert replies == [safe_reply]
+    assert len(captured) == 1
+    sent = json.loads(captured[0]["contents"][0]["parts"][0]["text"])
+    assert sent["brand"] == "Bewakoof"
+    assert sent["cod_amount_inr"] == 599
+    assert sent["awb"] == "DLV0A67100856"
+    assert sent["items"] == [{"name": "Graphic Tee", "qty": 1}]
+    for secret in ("Hidden Orchard", "Private Oaks", "9876543210"):
+        assert secret not in str(sent)

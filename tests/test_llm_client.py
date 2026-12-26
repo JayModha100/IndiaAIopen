@@ -68,12 +68,14 @@ def test_llm_client_uses_configured_model_header_key_and_retries_429() -> None:
             reason_code="CUSTOMER_NOT_REACHABLE",
             brand="Wakefit",
             cod_amount=499,
+            awb="DLV001",
+            items=[{"name": "Memory Foam Pillow", "qty": 2}],
             valid_dates=["2026-12-21", "2026-12-22"],
             language="en",
         )
         assert res is not None
         assert res.intent == "redirect"
-        assert not hasattr(res, "reply_text")
+        assert res.reply_text == "I can help with your delivery."
 
     asyncio.run(run())
     assert len(calls) == 2
@@ -87,6 +89,11 @@ def test_llm_client_uses_configured_model_header_key_and_retries_429() -> None:
     sent_text = json.dumps(calls[0]["body"])
     assert "Flat 302" not in sent_text
     assert "Sector 21" not in sent_text
+    sent_ctx = json.loads(calls[0]["body"]["contents"][0]["parts"][0]["text"])
+    assert sent_ctx["brand"] == "Wakefit"
+    assert sent_ctx["cod_amount_inr"] == 499
+    assert sent_ctx["awb"] == "DLV001"
+    assert sent_ctx["items"] == [{"name": "Memory Foam Pillow", "qty": 2}]
 
 
 def test_llm_client_returns_none_when_key_missing_or_budget_exceeded_or_unsafe() -> None:

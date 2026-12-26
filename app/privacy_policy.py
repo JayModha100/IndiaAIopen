@@ -92,6 +92,11 @@ def _contains_known(text: str, values: Iterable[str]) -> bool:
                for v in values if isinstance(v, str) and v.strip())
 
 
+_ISO_CALENDAR_DATE_RE = re.compile(
+    r"\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b"
+)
+
+
 def _inspect(text: str, phones: tuple[str, ...], addresses: tuple[str, ...]) -> tuple[str, str | None]:
     # The parser is local only. Never pass the parser's extracted fields to Gemini.
     from app.pii import _passes_parser_checks
@@ -101,18 +106,19 @@ def _inspect(text: str, phones: tuple[str, ...], addresses: tuple[str, ...]) -> 
     if len(text) > 2048:
         return "[REDACTED]", "oversized"
     text = _normalize(text)
-    digits = re.sub(r"\D", "", text)
+    no_iso_date = _ISO_CALENDAR_DATE_RE.sub(" ", text)
+    digits = re.sub(r"\D", "", no_iso_date)
     phone = (
         "[PHONE]" in text or _contains_known(text, phones)
         or any(re.sub(r"\D", "", p)[-10:] in digits for p in phones
                if isinstance(p, str) and len(re.sub(r"\D", "", p)) >= 7)
-        or (len(digits) >= 6 and next(iter(phonenumbers.PhoneNumberMatcher(text, "IN")), None) is not None)
-        or bool(_PHONE.search(text))
+        or (len(digits) >= 6 and next(iter(phonenumbers.PhoneNumberMatcher(no_iso_date, "IN")), None) is not None)
+        or bool(_PHONE.search(no_iso_date))
         or _spoken_phone(text)
     )
     address = (
         "[ADDRESS]" in text or _contains_known(text, addresses)
-        or bool(_LOCATION.search(text)) or not _passes_parser_checks(_PHONE.sub(" ", text).strip() or "ok")
+        or bool(_LOCATION.search(text)) or not _passes_parser_checks(_PHONE.sub(" ", no_iso_date).strip() or "ok")
     )
     # Redact the complete utterance instead of retaining unknown fragments of a
     # compound street address or spoken phone. Preserve both markers when needed.
@@ -163,6 +169,113 @@ def prepare_llm_payload(
     return LLMPayload(True, None, current, safe[-6:])
 
 
+_UNCONDITIONAL_PROMISE_RE = re.compile(
+    r"(?:"
+    r"\bon\s+us\b"
+    r"|\b\d+\s*%\s*(?:off|discount)\b"
+    r"|\b(?:rs\.?|inr|₹)\s*\d+\s*(?:off|discount|cashback|refund|credit)\b"
+    r"|\b(?:guarantee\w*|promise[sd]?|promising|approve[sd]?|approving|grant(?:ed|ing|s)?)\b"
+    r"|\b(?:we|i)(?:'ll|\s+will|\s+can|\s+shall)\s+(?:offer|give|provide|approve|grant|waive|reimburse|credit|refund|compensate|cover)\b"
+    r"|\b(?:issuing|offering|giving|providing|approving|granting|waiving|reimbursing|crediting)\s+"
+    r"(?:you\s+)?(?:a\s+)?(?:refund|discount|cashback|waiver|reimbursement|credit(?!\s+card\b)|compensation|free\s+(?:delivery|shipping))\b"
+    r"|\b(?:you(?:'ll|\s+will)\s+get|enjoy)\s+(?:a\s+)?(?:\d+%|free|discount|refund|cashback|waiver|credit(?!\s+card\b))\b"
+    r"|छूट\s*देंगे|रिफंड\s*देंगे|फ्री\s*डिलीवरी\s*देंगे|पैसे\s*वापस\s*देंगे"
+    r"|தள்ளுபடி\s*தருகிறோம்|பணம்\s*திருப்பி\s*தருகிறோம்|இலவச\s*டெலிவரி"
+    r")",
+    re.I,
+)
+_PROMISE_TERM_RE = re.compile(
+    r"(?:"
+    r"\b(?:waive\w*|reimburs\w*|compensat\w*|discount\w*|refund\w*|cashback|voucher|coupon|credit(?!\s+card\b)\w*)\b"
+    r"|\bfree\s+(?:delivery|shipping)\b"
+    r"|छूट|रिफंड|मुफ्त|फ्री\s*डिलीवरी|पैसे\s*वापस|मुआवजा"
+    r"|தள்ளுபடி|பணம்\s*திருப்ப\w*|இலவச|இழப்பீடு"
+    r")",
+    re.I,
+)
+_NEGATED_PROMISE_PREFIX_RE = re.compile(
+    r"\b(?:cannot|can't|can\s+not|unable\s+to|not\s+able\s+to|do\s+not|don't|will\s+not|won't|never|no)\s+"
+    r"(?:be\s+able\s+to\s+)?(?:offer|give|provide|approve|grant|waive|reimburse|credit|issue|refund|discount|guarantee|promise)\b",
+    re.I,
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?;।\n,]+|\b(?:but|however|though|although)\b", re.I)
+
+
+_PREMATURE_COMPLETION_RE = re.compile(
+    r"(?:"
+    r"\b(?:your|the)\s+(?:order|re-?attempt|delivery|address|payment|return|cancellation|rto)\s+(?:has\s+been|is\s+now|was)\s+"
+    r"(?:successfully\s+)?(?:scheduled|confirmed|updated|rescheduled|cancelled|canceled|switched|booked)\b"
+    r"|\bwe\s+have\s+(?:scheduled|updated|confirmed|cancelled|canceled|switched|booked)\s+(?:your|the)\b"
+    r"|\bsuccessfully\s+(?:scheduled|updated|confirmed|cancelled|canceled|switched|booked)\b"
+    r")",
+    re.I,
+)
+
+
+def is_safe_llm_reply(
+    reply_text: str | None,
+    *,
+    intent: str | None = None,
+    known_phones: Iterable[str] = (),
+    known_addresses: Iterable[str] = (),
+    awb: str | None = None,
+    max_chars: int = 400,
+    allow_completion_claims: bool = True,
+) -> bool:
+    """Return True only when an LLM-authored reply is concise, PII-free, and policy-safe."""
+    if not isinstance(reply_text, str):
+        return False
+    clean = _normalize(reply_text).strip()
+    if not clean or len(clean) > max_chars:
+        return False
+    if intent in {"no_promise", "close_politely", "opt_out"}:
+        return False
+    if not allow_completion_claims and _PREMATURE_COMPLETION_RE.search(clean):
+        return False
+    if _PLACEHOLDER.search(clean) or _contains_known(clean, known_addresses):
+        return False
+
+    # Strip known AWB before digit/phone inspection so 7+ digit AWBs are not misclassified.
+    no_awb = clean
+    if isinstance(awb, str) and awb.strip():
+        no_awb = re.sub(re.escape(awb.strip()), " [AWB] ", no_awb, flags=re.I)
+
+    phones = tuple(known_phones)
+    digits = re.sub(r"\D", "", no_awb)
+    if (
+        _contains_known(no_awb, phones)
+        or any(
+            re.sub(r"\D", "", p)[-10:] in digits
+            for p in phones
+            if isinstance(p, str) and len(re.sub(r"\D", "", p)) >= 7
+        )
+        or (len(digits) >= 6 and next(iter(phonenumbers.PhoneNumberMatcher(no_awb, "IN")), None) is not None)
+        or bool(_PHONE.search(no_awb))
+        or _spoken_phone(no_awb)
+    ):
+        return False
+
+    from app.pii import extract_address_fields
+
+    parsed = extract_address_fields(no_awb)
+    if parsed.line1 or parsed.pincode:
+        return False
+
+    for raw_clause in _CLAUSE_SPLIT_RE.split(clean):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        if _UNCONDITIONAL_PROMISE_RE.search(clause):
+            return False
+        term_match = _PROMISE_TERM_RE.search(clause)
+        if term_match:
+            neg_match = _NEGATED_PROMISE_PREFIX_RE.search(clause)
+            if neg_match is None or neg_match.start() > term_match.start():
+                return False
+
+    return True
+
+
 # Only application-defined audit fields can enter the timeline. No caller-supplied
 # prose, nested objects, exception strings, or arbitrary keys are persisted.
 _SUMMARIES = {
@@ -185,11 +298,24 @@ _SUMMARIES = {
     "reminder_sent": "No-reply reminder sent",
     "escalated_ops": "Escalated to Ops",
 }
+ALLOWED_OBJECTION_TAGS = frozenset({
+    "not_home", "out_of_town", "busy_slot", "wrong_address", "cash_not_ready",
+    "refused_delivery", "never_ordered", "price_dispute", "late_delivery",
+    "need_human", "unclear_reason",
+})
+ALLOWED_QUESTION_TOPICS = frozenset({
+    "date", "slot", "date_and_slot", "address", "pincode", "landmark",
+    "prepaid_or_reattempt", "reattempt_or_rto", "confirm_action",
+    "general_intent", "alternative_option", "none",
+})
+_DATE_STR_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_SLOTS_SET = frozenset({"morning", "afternoon", "evening"})
+
 REASON_CODES = frozenset({"ADDRESS_ISSUE", "CUSTOMER_NOT_REACHABLE", "CUSTOMER_REFUSED",
                           "COD_NOT_READY", "FUTURE_DELIVERY_REQUESTED"})
 _ACTIONS = {"reattempt", "address_update", "prepaid", "rto", "opt_out", "no_promise",
-            "close_politely", "check_pincode", "no_reply", "redirect", "unclear",
-            "confirm_yes", "confirm_no"}
+            "close_politely", "check_pincode", "no_reply", "redirect", "order_inquiry",
+            "clarify", "escalate_ops", "unclear", "confirm_yes", "confirm_no"}
 _ENUMS = {
     "language": {"en", "hi", "ta", "hinglish"},
     "channel": {"web_chat", "eval"},
@@ -199,6 +325,7 @@ _ENUMS = {
     "reason": {"invalid_format", "no_reply"},
     "payment_mode": {"COD", "prepaid", "PREPAID"},
     "shipment_status": {"rescued", "rto_confirmed", "opted_out", "escalated_ops"},
+    "question_topic": ALLOWED_QUESTION_TOPICS,
 }
 
 
@@ -210,6 +337,18 @@ def sanitize_timeline(event_type: str, metadata: Mapping[str, Any] | None) -> tu
     for key, val in metadata.items():
         if key in _ENUMS and isinstance(val, str) and val in _ENUMS[key]:
             safe[key] = val
+        elif key == "unavailable_dates" and isinstance(val, (list, tuple)):
+            dates = [d for d in val if isinstance(d, str) and _DATE_STR_RE.fullmatch(d)]
+            if dates:
+                safe[key] = dates[:4]
+        elif key == "unavailable_slots" and isinstance(val, (list, tuple)):
+            slots = [s for s in val if isinstance(s, str) and s in _SLOTS_SET]
+            if slots:
+                safe[key] = slots[:3]
+        elif key == "objections" and isinstance(val, (list, tuple)):
+            tags = [t for t in val if isinstance(t, str) and t in ALLOWED_OBJECTION_TAGS]
+            if tags:
+                safe[key] = tags[:5]
         elif (key == "operator_id" and event_type in {"human_takeover_enabled", "human_takeover_released"}
               and isinstance(val, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,127}", val)
               and not re.search(r"\d{6}", val)):

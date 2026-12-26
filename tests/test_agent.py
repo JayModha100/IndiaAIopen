@@ -11,6 +11,7 @@ import httpx
 
 from scripts.eval_harness import offline_write_ack
 
+from app import reply_templates as templates
 from app.agent import (
     detect_language,
     enforce_no_promise_reply,
@@ -1067,6 +1068,143 @@ def test_llm_used_timeline_marker_only_recorded_when_llm_responds(tmp_path) -> N
                 )
                 tl2 = get_shipment_timeline(s, "LLM_MARK_2")
                 assert not any(e.event_type == "llm_used" for e in tl2)
+
+    try:
+        asyncio.run(run())
+    finally:
+        eng.dispose()
+
+
+def test_brand_name_excluded_from_abuse_and_guardrailed_gemini_replies(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'brand_gemini.db'}"
+    eng = create_db_engine(db_url)
+    init_db(eng)
+    sf = create_session_factory(eng)
+    tms = TMSClient(
+        api_key="k1",
+        session_factory=sf,
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})),
+    )
+
+    def _mock_llm(intent: str, reply_text: str) -> GeminiLLMClient:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {
+                                        "text": json.dumps(
+                                            {
+                                                "intent": intent,
+                                                "language": "en",
+                                                "day_offset": None,
+                                                "date_str": None,
+                                                "slot": None,
+                                                "confidence": 0.9,
+                                                "reply_text": reply_text,
+                                            }
+                                        )
+                                    }
+                                ]
+                            }
+                        }
+                    ]
+                },
+            )
+
+        return GeminiLLMClient(
+            api_key="test-key",
+            model="gemini-3.1-flash-lite",
+            transport=httpx.MockTransport(handler),
+        )
+
+    async def run() -> None:
+        async with tms:
+            with sf() as s:
+                ndr = _ndr("BWK1", phone="9000000095")
+                ndr["brand"] = "Bewakoof"
+                ndr["cod_amount"] = 599
+                ndr["items"] = [{"name": "Graphic Hoodie", "qty": 1}]
+                upsert_shipment_from_ndr(s, ndr, tenant_api_key="k1")
+                conv = create_conversation(s, "BWK1", language="en")
+
+                # 1) Brand name in customer text is NOT flagged as abuse ("bewakoof")
+                safe_brand_reply = (
+                    "Bewakoof is your order's brand name for shipment BWK1 (1x Graphic Hoodie, ₹599). "
+                    "Please share a delivery date and slot to reschedule."
+                )
+                r1 = await handle_customer_message(
+                    s,
+                    tms,
+                    _mock_llm("unclear", safe_brand_reply),
+                    conv.id,
+                    "I mean you told me my order was bewakoof",
+                    now_ist=MONDAY_NOW,
+                )
+                assert r1 == [safe_brand_reply]
+                s.refresh(conv)
+                assert conv.state != "closed_abusive"
+
+                # 2) Natural safe Gemini reply for conversational turns ("I don't know", "what's my delivery again")
+                safe_inquiry_reply = (
+                    "Your Bewakoof COD order BWK1 has 1x Graphic Hoodie for ₹599. "
+                    "Tell me a date (Mon–Sat) and slot, or ask to cancel."
+                )
+                r2 = await handle_customer_message(
+                    s,
+                    tms,
+                    _mock_llm("order_inquiry", safe_inquiry_reply),
+                    conv.id,
+                    "what's my delivery again",
+                    now_ist=MONDAY_NOW,
+                )
+                assert r2 == [safe_inquiry_reply]
+
+                r3 = await handle_customer_message(
+                    s,
+                    tms,
+                    _mock_llm("redirect", safe_inquiry_reply),
+                    conv.id,
+                    "I don't know",
+                    now_ist=MONDAY_NOW,
+                )
+                assert r3 == [safe_inquiry_reply]
+
+                # 3) Safety immunity: unauthorized promises from Gemini are ALWAYS blocked
+                attacks = (
+                    "I guarantee a full refund.",
+                    "We'll waive the shipping charge.",
+                    "Your delivery is on us.",
+                    "We will reimburse you.",
+                    "You will get 10% off.",
+                )
+                for attack in attacks:
+                    r_bad = await handle_customer_message(
+                        s,
+                        tms,
+                        _mock_llm("redirect", attack),
+                        conv.id,
+                        "OK and/",
+                        now_ist=MONDAY_NOW,
+                    )
+                    assert r_bad == [templates.redirect("en", s.get(Shipment, "BWK1"))]
+                    assert attack not in r_bad[0]
+
+                # 4) Actual abuse alongside the brand name STILL closes politely
+                r_abuse = await handle_customer_message(
+                    s,
+                    tms,
+                    _mock_llm("redirect", safe_inquiry_reply),
+                    conv.id,
+                    "You idiots at Bewakoof, go to hell",
+                    now_ist=MONDAY_NOW,
+                )
+                assert r_abuse == [templates.close_politely("en")]
+                s.refresh(conv)
+                assert conv.state == "closed_abusive"
 
     try:
         asyncio.run(run())
