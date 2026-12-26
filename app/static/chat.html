@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <title>Delivery assistant · Dellivery NDR Rescue</title>
-  <link rel="stylesheet" href="/static/css/chat.css">
-  <script defer src="/static/js/chat.js"></script>
+  <link rel="stylesheet" href="/static/css/chat.css?v=3">
+  <script defer src="/static/js/chat.js?v=3"></script>
 </head>
 <body>
 <header>
@@ -14,7 +14,12 @@
   <button id="new-demo-btn" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>New demo</button>
 </header>
 <main>
-<section id="start-panel">
+<section id="opening">
+  <p id="opening-message" role="status">Opening chat…</p>
+  <button id="retry-chat" class="primary" hidden>Retry this conversation</button>
+  <noscript>Enable JavaScript to use customer chat.</noscript>
+</section>
+<section id="start-panel" hidden>
   <div class="intro">
     <div class="eyebrow">Interactive demo</div>
     <h1>Try the delivery assistant</h1>

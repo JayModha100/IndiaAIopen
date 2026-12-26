@@ -185,13 +185,15 @@ def _get_llm_client() -> GeminiLLMClient | None:
 @app.get("/")
 def ops_console(_ops_user: str = Depends(require_ops_auth)) -> FileResponse:
     """Serve the Ops Console UI behind HTTP Basic auth."""
-    return FileResponse(_STATIC_DIR / "index.html", media_type="text/html")
+    return FileResponse(_STATIC_DIR / "index.html", media_type="text/html",
+                        headers={"Cache-Control": "private, no-store"})
 
 
 @app.get("/chat")
 def customer_chat_ui() -> FileResponse:
     """Serve the WhatsApp-style customer web chat UI."""
-    return FileResponse(_STATIC_DIR / "chat.html", media_type="text/html")
+    return FileResponse(_STATIC_DIR / "chat.html", media_type="text/html",
+                        headers={"Cache-Control": "private, no-store"})
 
 
 @app.get("/health")

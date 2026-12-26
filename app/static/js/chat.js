@@ -41,7 +41,7 @@
     } : { cache: "no-store" });
     if (!response.ok) {
       const messages = {
-        404: "This conversation is unavailable. Start a new demo.",
+        404: "This conversation is unavailable. Check the case link in the Ops queue.",
         409: "This shipment is unavailable. Please start another demo.",
         410: "This session expired. Start a new demo.",
         429: "Too many demos in a minute. Wait a minute and try again."
@@ -55,6 +55,22 @@
 
   function path() { return "/api/chat/" + encodeURIComponent(currentId); }
 
+  function showLookupError(message) {
+    clearTimeout(timer);
+    revision++;
+    currentId = null;
+    el("start-panel").hidden = el("chat-panel").hidden = el("new-demo-btn").hidden = true;
+    el("opening").hidden = el("retry-chat").hidden = false;
+    show("opening-message", message);
+  }
+
+  function rememberCase(id) {
+    const url = new URL(location.href);
+    if (id) url.searchParams.set("conversation_id", id);
+    else url.searchParams.delete("conversation_id");
+    history.replaceState({}, "", url);
+  }
+
   function switchCase(id) {
     clearTimeout(timer);
     revision++;
@@ -64,10 +80,8 @@
     input.value = "";
     show("send-error", "");
     show("start-error", "");
-    const url = new URL(location.href);
-    if (id) url.searchParams.set("conversation_id", id);
-    else url.searchParams.delete("conversation_id");
-    history.replaceState({}, "", url);
+    rememberCase(id);
+    el("opening").hidden = true;
     el("start-panel").hidden = Boolean(id);
     el("chat-panel").hidden = el("new-demo-btn").hidden = !id;
   }
@@ -166,8 +180,7 @@
       if (version === revision) render(data);
     } catch (err) {
       if (version === revision && err.status === 404) {
-        switchCase(null);
-        show("start-error", err.message);
+        showLookupError(err.message);
       }
     } finally {
       if (version === revision) schedule();
@@ -211,7 +224,7 @@
     button.firstElementChild.textContent = id ? "Opening chat…" : "Creating shipment…";
     show("start-error", "");
     try {
-      if (!id) {
+      if (id === null) {
         const result = await request("/api/chat/start", {
           isolated_demo: true,
           reason_code: start.elements.reason.value,
@@ -219,13 +232,25 @@
           customer_name: el("demo-name").value.trim() || "Asha"
         });
         id = result.conversation_id;
+        if (!id) throw new Error("Missing conversation");
+        rememberCase(id);
+        el("start-panel").hidden = true;
       }
+      el("opening").hidden = false;
+      el("retry-chat").hidden = true;
+      show("opening-message", "Opening conversation…");
+      if (!id) throw new Error("Invalid conversation link");
       const data = await request("/api/chat/" + encodeURIComponent(id));
+      if (data.conversation?.id !== id) throw new Error("Unexpected conversation");
       switchCase(id);
       render(data);
       window.scrollTo(0, 0);
       schedule();
     } catch (err) {
+      if (id != null) {
+        showLookupError(err.status === 404 ? err.message : "Couldn’t load this conversation. Please retry.");
+        return;
+      }
       switchCase(null);
       show("start-error", err.status ? err.message : "Couldn’t connect to the demo. Please try again.");
     } finally {
@@ -246,6 +271,8 @@
     if (document.hidden) clearTimeout(timer);
     else refresh();
   });
-  const initial = new URLSearchParams(location.search).get("conversation_id");
-  if (initial) launch(initial);
+  const linkedId = () => new URLSearchParams(location.search).get("conversation_id");
+  el("retry-chat").addEventListener("click", () => launch(linkedId()));
+  if (linkedId() !== null) launch(linkedId());
+  else switchCase(null);
 })();

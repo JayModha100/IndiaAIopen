@@ -947,6 +947,26 @@ def test_quick_reply_chips_saturday_date_language_and_conditional_upi(tmp_path) 
     assert hi_cod_chips[-1]["kind"] == "stop"
 
 
+def test_ops_chat_links_and_cache_policy(tmp_path, monkeypatch):
+    try:
+        _configure_app(tmp_path, monkeypatch, lambda _: httpx.Response(404))
+        with TestClient(app) as client:
+            ops = client.get("/", auth=("ops", "super-secret-ops-pass"))
+            demo = re.search(r'href="(/chat\?v=\d+)"', ops.text).group(1)
+            version = demo.split("?")[1]
+            script = client.get("/static/js/ops.js?" + version).text
+            assert f'/static/js/ops.js?{version}' in ops.text
+            assert f'"/chat?conversation_id=" + encodeURIComponent(conv.id) + "&{version}"' in script
+            for page in (ops, client.get(demo), client.get("/chat?conversation_id=invalid")):
+                assert page.status_code == 200 and "no-store" in page.headers["cache-control"]
+                if page is not ops:
+                    assert '<section id="start-panel" hidden>' in page.text
+                    assert f'/static/js/chat.js?{version}' in page.text
+                    assert f'/static/css/chat.css?{version}' in page.text
+    finally:
+        _cleanup_app_state()
+
+
 def test_static_assets_and_script_xss_inert_on_both_pages(tmp_path, monkeypatch) -> None:
     try:
         sf, _ = _configure_app(tmp_path, monkeypatch, lambda r: httpx.Response(404, json={}))

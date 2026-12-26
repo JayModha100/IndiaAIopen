@@ -253,7 +253,7 @@
     status(el("detail-status"), ship, conv);
     const chat = conv.channel === "web_chat";
     el("open-chat-link").hidden = !chat;
-    el("open-chat-link").href = "/chat?conversation_id=" + encodeURIComponent(conv.id);
+    el("open-chat-link").href = "/chat?conversation_id=" + encodeURIComponent(conv.id) + "&v=3";
     const stopped = conv.opted_out || ship.status === "opted_out";
     const closed = stopped || TERMINAL_STATES.has(conv.state) || !chat;
     const owned = conv.human_takeover;
