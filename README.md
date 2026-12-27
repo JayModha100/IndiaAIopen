@@ -6,7 +6,7 @@ When a cash-on-delivery shipment fails, the customer can choose another delivery
 
 ## Review the live pilot
 
-Use sandbox data only. Allow time for a cold start. The console uses HTTP Basic Auth. Obtain credentials privately from the submitter.
+Use fictional data only. Allow time for a cold start. The public sandbox demo sets `OPS_AUTH_ENABLED=false` so reviewers can use the shared Ops controls without signing in. Production defaults to `OPS_AUTH_ENABLED=true` and requires HTTP Basic Auth.
 
 1. Open **NDR Queue → All**. The default Action Required bucket excludes completed cases. Search by the shipment's air waybill (AWB).
 2. Select a row. Compare **Conversation**, **Timeline** and **Write-Back Audit**. The audit shows the intent, idempotency key, status, HTTP response code and attempt count.
@@ -23,20 +23,24 @@ Use sandbox data only. Allow time for a cold start. The console uses HTTP Basic 
 
 Try [the simulator](https://indiaaiopen.onrender.com/chat) with **Missed delivery** and **हिन्दी**. Start a chat and tap the suggested question to try free-text classification. The chat shows the model and token count when usage is recorded. Use fictional details only. Each new trial has a separate sandbox tenant, so STOP remains in effect for that trial without affecting other trials or the six Ops examples. Starts are rate-limited. Treat conversation links as private.
 
+To test the **Outbound Voice Call** prototype, start a fresh English chat, send “cancel my order” and wait for the confirmation question. Open **Outbound Voice Call**. The first prompt should name the cancellation. Press **2** to discard it and return to the main menu. The shipment should stay **In progress**.
+
 ## Verification
 
 | Check | Observed result |
 | --- | --- |
-| Python tests | **348 passed**, one existing Starlette TestClient deprecation warning. `pip check` found no broken requirements. |
+| Python tests | **371 passed**, one existing Starlette TestClient deprecation warning. `pip check` found no broken requirements. |
 | Official sample | 300/300 actions and required fields |
 | Handwritten held-out set | 45/45 actions and required fields (kept separate from tuning) |
 | Unseen adversarial regression set | 28/28 actions and required fields |
-| Live smoke | **13/13 passed** against `https://indiaaiopen.onrender.com` (commit `7b955f2`, Neon PostgreSQL at `0002`, official TMS sandbox, live `gemini-3.1-flash-lite`) |
-| Ops UI & Voice IVR | `b9dec7a` passed local desktop and mobile Chrome checks. `/chat` passed both a fresh 5-turn live trial (`16a35b7`) and a live Outbound Voice Call IVR DTMF `1→3→1` flow (`Wakefit` / `DLVSE6D2EC16` → `Rescued` on `7b955f2`) with 0 console errors and 0 HTTP ≥ 400 responses. |
+| Live smoke | **13/13 passed** against `https://indiaaiopen.onrender.com` (commit [`b482de2`](https://github.com/JayModha100/IndiaAIopen/commit/b482de2ef3a6bda23880bec91357fc8c87390d80), Neon PostgreSQL at `0002`, official TMS sandbox, live `gemini-3.1-flash-lite`) |
+| Live voice check | On `b482de2`, the English cancellation prompt appeared before the menu. Pressing **2** cleared the pending action on `DLVSB67BD463`. Neon showed `in_progress` and zero ledger entries. No console or HTTP errors were observed. |
 
 The [offline harness](scripts/eval_harness.py) scored **373/373** (300/300 official, 45/45 held-out, 28/28 unseen adversarial) on both action accuracy and action-plus-field accuracy. Its assertions detected **0 PII leaks, 0 unauthorized promises, 0 premature/unexpected/duplicate writes, and 0 false rescues**. Execution was 100% deterministic with zero Gemini requests and ₹0.00 offline LLM cost. These results describe the fixtures; they do not measure live model accuracy or real courier delivery rates.
 
-The [live verifier](scripts/smoke_live.py) checked `/health`, `/chat`, Ops Basic Auth enforcement (`401` unauthenticated, `200` authenticated), all five TMS write contracts (`/reattempt`, `/address`, `/payment-mode`, `/rto`, `/opt-out`), duplicate confirmation idempotency, refusal of unauthorized promises (no writes), Ops pagination and analytics, and live `gemini-3.1-flash-lite` telemetry persisted to Neon (`awb=DLVS0595C52F`, `conversation_id=4b02c029-6325-421d-9fd4-f1894ffcf6fb`, `timeline_id=4162`, `prompt_tokens=1416`, `completion_tokens=211`, `persisted_list_cost_inr=0.0569925`). The prepaid check verified the `PREPAID_PENDING` / `PAYMENT_LINK_SENT` workflow described in [Architecture](ARCHITECTURE.md).
+The [live verifier](scripts/smoke_live.py) checked `/health`, `/chat`, public Ops (`GET /` and `GET /api/ops/analytics` both returned `200`), queue pagination, duplicate confirmation, refusal of unauthorized promises and all five TMS writes (`/reattempt`, `/address`, `/payment-mode`, `/rto`, `/opt-out`). The prepaid check verified the `PREPAID_PENDING` / `PAYMENT_LINK_SENT` workflow described in [Architecture](ARCHITECTURE.md).
+
+Scenario 3 matched the Hindi Gemini turn to Neon and the Ops timeline (AWB `DLVSADB6786A`, event `4221`). The verifier reported `prompt_tokens=1412`, `completion_tokens=209`, `persisted_list_cost_inr=0.0566525`. The cost is a list-price estimate for that turn.
 
 ## Requirement traceability
 
@@ -53,7 +57,9 @@ Paths below are relative to the [live service](https://indiaaiopen.onrender.com/
 | G1 · Evaluation and economics | [Harness](scripts/eval_harness.py), [Gemini client](app/llm_client.py), [usage records](app/models.py), [SQL analytics](app/state_store.py) | Offline commands below and `GET /api/ops/analytics` |
 | Bonus · Pincode serviceability | [Local validation](app/validators.py), [TMS lookup](app/tms_client.py) | Chat or eval address turn → TMS `GET /v1/pincodes/{pincode}` |
 | Bonus · Native Hindi and Tamil | [Language handling](app/agent.py), [templates](app/reply_templates.py), [voice IVR](app/voice_fallback.py) | `/chat` and voice IVR with `hi` / `ta` (`hi-IN` / `ta-IN`) and both eval routes |
-| Bonus · Outbound Voice Call IVR Fallback | [Voice IVR state machine](app/voice_fallback.py), [auto-queue poller](app/poller.py), [Ops & chat APIs](app/ops_routes.py), [chat voice UI](app/static/chat.html) | `POST /api/chat/{id}/voice/start`, `POST /api/chat/{id}/voice/input`, `POST /api/ops/conversations/{id}/voice-call` (browser Web Speech API + DTMF transport swaps cleanly to Exotel/Twilio + Cloud TTS in production) |
+| Bonus · Outbound Voice Call IVR Fallback | [Voice IVR state machine](app/voice_fallback.py), [auto-queue poller](app/poller.py), [Ops & chat APIs](app/ops_routes.py), [chat voice UI](app/static/chat.html) | `POST /api/chat/{id}/voice/start`, `POST /api/chat/{id}/voice/input`, `POST /api/ops/conversations/{id}/voice-call` |
+
+The **Outbound Voice Call** is a browser-based Web Speech API + DTMF IVR prototype. The browser simulates call transport and plays prompts with speech synthesis. The keypad works independently of optional speech recognition. Production phone calls would require Exotel or Twilio plus Cloud TTS.
 
 ## Local quickstart
 
@@ -79,12 +85,12 @@ Visit [local health](http://127.0.0.1:8000/health) or [local Ops](http://127.0.0
 | --- | --- |
 | `DATABASE_URL`, `APP_TIMEZONE` | Local `sqlite:///./ndr_rescue.db` or PostgreSQL. IST delivery rules (`Asia/Kolkata`, today..+3 days, no Sundays; same-day cutoffs `12:00` morning, `17:00` afternoon, `20:00` evening). |
 | `TMS_BASE_URL`, `TMS_API_KEY` | Sandbox host and default tenant for Ops, chat, webhook and polling |
-| `OPS_USERNAME`, `OPS_PASSWORD` | Username defaults to `ops`. A missing password denies access. |
+| `OPS_AUTH_ENABLED`, `OPS_USERNAME`, `OPS_PASSWORD` | Basic Auth defaults to enabled. The username defaults to `ops`. A missing password denies access when enabled. Only the public sandbox demo disables authentication for reviewers. |
 | `ENABLE_EVAL_HOOKS`, `CREDENTIAL_ENCRYPTION_KEY`, `EVAL_CREDENTIAL_TTL_MINUTES` | Hooks default off and are enabled on Render. Production requires a stable Fernet key. Default inactivity limit is 60 minutes. |
 | `WEBHOOK_SECRET` | Set this to enforce the `X-Webhook-Secret` header. An empty setting disables the secret check. |
 | `ENABLE_POLLER`, `POLL_INTERVAL_SECONDS`, `OUTREACH_BATCH_SIZE` | Poller off locally and on the reviewed deployment (protects 30 rpm TMS quota). Defaults are 120 seconds and 25 new conversations per cycle; bounded sync uses per-tenant `list_ndr_pages_with_cursor`. |
 | `ENABLE_REMINDER_SWEEP`, `REMINDER_SWEEP_INTERVAL_SECONDS` | Independent no-reply reminder sweep (0 TMS calls). Off locally by default; `true` and `1800`s on Render so Neon can auto-suspend between 30-min sweeps. |
-| `OPS_POLL_DEFAULT_MAX_PAGES`, `REMINDER_AFTER_MINUTES`, `ESCALATE_AFTER_MINUTES` | Manual sync defaults to two pages, capped at five (per-tenant cursor advances and wraps). Reminder and escalation intervals default to 30 and 60 minutes. |
+| `OPS_POLL_DEFAULT_MAX_PAGES`, `REMINDER_AFTER_MINUTES`, `ESCALATE_AFTER_MINUTES` | Manual sync defaults to two pages, capped at five (per-tenant cursor advances and wraps). One reminder is due after 30 minutes without a reply. Continued silence triggers Ops escalation 60 minutes after the reminder is sent. Each action waits for the next sweep. |
 | `LLM_API_KEY`, `LLM_MODEL` | Optional Gemini classification. Explicitly set `gemini-3.1-flash-lite` to match the deployment. |
 | `LLM_INPUT_COST_PER_1M_USD`, `LLM_OUTPUT_COST_PER_1M_USD`, `USD_TO_INR` | Required with a model key. The pilot used 0.25, 1.50 and 85.0 respectively for list-price estimates. |
 
