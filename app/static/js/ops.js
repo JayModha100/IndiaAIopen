@@ -209,7 +209,7 @@
     el("detail-empty").classList.remove("hidden");
     el("detail-panel").classList.add("hidden");
     el("ops-reply-input").value = "";
-    drawer.querySelector("details").open = false;
+    drawer.querySelector("details").open = true;
     selectPane("thread");
     drawer.showModal();
     drawer.scrollTop = 0;
@@ -252,7 +252,8 @@
     put("detail-lang", languages[conv.language] || conv.language);
     put("detail-attempt", ship.attempt_no);
     put("detail-address", [ship.address_line1, ship.address_landmark, ship.address_city, ship.address_pincode].filter(Boolean).join(", ") || "—");
-    put("detail-resolution-source", label(detail.resolution_source || conv.resolution_source));
+    const source = detail.resolution_source || conv.resolution_source;
+    put("detail-resolution-source", source === "ai_agent" ? "AI agent" : label(source));
     priority(el("detail-priority-pill"), detail);
     put("detail-priority-reason", detail.rto_risk_reason);
     status(el("detail-status"), ship, conv);
