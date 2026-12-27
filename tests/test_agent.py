@@ -957,7 +957,7 @@ def test_reminder_suppressed_on_takeover_or_durable_opt_out_and_eval_no_fallback
                     "conversation_started",
                 ]
 
-                # 3) Post-resolution eval conversation with cleared key NEVER falls back to global key
+                # 3) Resolved eval retains only a tenant credential. Simulate TTL purge.
                 upsert_shipment_from_ndr(
                     s, _ndr("EVAL_ISO", phone="9000000083"), tenant_api_key="eval-tenant-key"
                 )
@@ -970,7 +970,9 @@ def test_reminder_suppressed_on_takeover_or_durable_opt_out_and_eval_no_fallback
                 await handle_customer_message(
                     s, tms, None, c_eval.id, "Yes", now_ist=MONDAY_NOW
                 )
-                assert s.get(Conversation, c_eval.id).eval_tms_api_key is None
+                assert s.get(Conversation, c_eval.id).eval_tms_api_key.startswith("enc:v1:")
+                c_eval.eval_tms_api_key = None
+                s.commit()
                 calls_before = len(tms_requests)
 
                 # Subsequent change request on cleared eval conv must NOT call TMS with global key!
@@ -981,9 +983,9 @@ def test_reminder_suppressed_on_takeover_or_durable_opt_out_and_eval_no_fallback
                     s, tms, None, c_eval.id, "Yes", now_ist=MONDAY_NOW
                 )
                 assert len(tms_requests) == calls_before
-                assert "not confirmed yet" in r_iso[0].lower()
-                assert s.get(Conversation, c_eval.id).state == "escalated_ops"
-                assert any(
+                assert "confirmed!" in r_iso[0].lower()
+                assert s.get(Conversation, c_eval.id).state == "resolved"
+                assert not any(
                     e.event_type == "tms_writeback_failed"
                     for e in get_shipment_timeline(s, "EVAL_ISO")
                 )

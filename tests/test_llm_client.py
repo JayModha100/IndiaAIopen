@@ -59,11 +59,17 @@ def test_llm_client_uses_configured_model_header_key_and_retries_429() -> None:
             transport=httpx.MockTransport(handler),
             sleep_fn=fake_sleep,
         )
+        blocked = await client.classify_and_extract(
+            redacted_text="What is the cricket score today?",
+            history=[{"sender": "customer", "redacted_text": "My address is Flat 302 Sector 21"}],
+            reason_code="CUSTOMER_NOT_REACHABLE", language="en",
+        )
+        assert blocked is None and calls == []
         res = await client.classify_and_extract(
             redacted_text="What is the cricket score today?",
             history=[
                 {"sender": "agent", "redacted_text": "How can I help with your order?"},
-                {"sender": "customer", "redacted_text": "My address is Flat 302 Sector 21"},
+                {"sender": "customer", "redacted_text": "[REDACTED_ADDRESS]"},
             ],
             reason_code="CUSTOMER_NOT_REACHABLE",
             brand="Wakefit",

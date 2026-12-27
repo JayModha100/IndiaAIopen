@@ -99,7 +99,10 @@ def exercise(store, action, post, snapshot=None, duplicate=False):
     row = db.query(WritebackEntry).one()
     assert calls[0].headers["Idempotency-Key"] == row.idempotency_key
     assert row.attempts == 1
-    assert conv.eval_tms_api_key is None
+    if row.status == "succeeded" and action != "opt_out":
+        assert conv.eval_tms_api_key.startswith("enc:v1:")
+    else:
+        assert conv.eval_tms_api_key is None
     if row.status == "ambiguous":
         assert conv.pending_action_json == json.dumps(pending)
         assert conv.state == shipment.status == "escalated_ops"

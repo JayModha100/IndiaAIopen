@@ -35,6 +35,21 @@ _LOCATION = re.compile(
     r"|அருகில்|எதிரில்|தெரு|நகர்|பின்னால்|கோவில்|வாசல்|பள்ளி|மருத்துவமனை",
     re.I,
 )
+_DELIVERY_LOCATION = re.compile(
+    r"\b(?:(?:leave|drop)\s+(?:it\s+)?at|deliver\s+to|send\s+(?:it\s+)?to|"
+    r"staying\s+at|my\s+place\s+is)\s+\S"
+    r"|\b(?:manor|villa|residency|apartments?|heights|enclave|colony|nagar|"
+    r"bazaar|bazar|marg|road|lane|street|chowk|sector)\b",
+    re.I,
+)
+_PLACE_CITY = re.compile(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+,\s*[A-Z][a-z]+\b")
+
+
+def is_delivery_location(text: str) -> bool:
+    clean = _normalize(text)
+    return bool(_DELIVERY_LOCATION.search(clean) or _PLACE_CITY.search(clean))
+
+
 _CONTACT = re.compile(
     r"@|://|www\.|[+]\s*\d|\b(?:call|contact|reach me|phone|mobile|whatsapp|"
     r"email|e-mail|number|telephone|digits?|maps?|coordinate[s]?|gps|lat(?:itude)?|"
@@ -116,14 +131,19 @@ def _inspect(text: str, phones: tuple[str, ...], addresses: tuple[str, ...]) -> 
         or bool(_PHONE.search(no_iso_date))
         or _spoken_phone(text)
     )
+    location = is_delivery_location(text)
     address = (
-        "[ADDRESS]" in text or _contains_known(text, addresses)
+        location or "[REDACTED_ADDRESS]" in text
+        or "[ADDRESS]" in text or _contains_known(text, addresses)
         or bool(_LOCATION.search(text)) or not _passes_parser_checks(_PHONE.sub(" ", no_iso_date).strip() or "ok")
     )
     # Redact the complete utterance instead of retaining unknown fragments of a
     # compound street address or spoken phone. Preserve both markers when needed.
     if phone or address:
-        return " ".join(m for m, found in (("[PHONE]", phone), ("[ADDRESS]", address)) if found), (
+        marker = "[REDACTED_ADDRESS]" if location or "[REDACTED_ADDRESS]" in text else "[ADDRESS]"
+        if phone and location:
+            marker = "[ADDRESS] " + marker
+        return " ".join(m for m, found in (("[PHONE]", phone), (marker, address)) if found), (
             "address" if address else "phone"
         )
     if _CONTACT.search(text) or _PLACEHOLDER.search(text) or len(digits) >= 5:
@@ -163,6 +183,9 @@ def prepare_llm_payload(
     for entry in history:
         if not isinstance(entry, Mapping) or entry.get("sender") not in ("agent", "customer", "human_ops"):
             continue
+        if any(isinstance(entry.get(k), str) and is_delivery_location(entry[k])
+               for k in ("text", "redacted_text")):
+            return LLMPayload(False, "address", "[REDACTED_ADDRESS]", [])
         cleaned, risk = _inspect(entry.get("redacted_text", entry.get("text", "")), phones, addresses)
         if risk is None:
             safe.append({"sender": entry["sender"], "redacted_text": cleaned})
@@ -283,6 +306,21 @@ def is_safe_voice_prompt(
     return not _has_unauthorized_promise(clean)
 
 
+_FINANCIAL_LANGUAGE = re.compile(
+    r"\b(?:free|complimentary|gratis|charges?|fees?|money|prices?|pricing|costs?|"
+    r"waiv\w*|reimburs\w*|refund\w*|discount\w*|cash[\s-]*back|credits?|"
+    r"compensat\w*|rebat\w*|vouchers?|coupons?|savings?|cheaper|rupees?|"
+    r"pay\s+(?:less|nothing|zero)|no\s+payment|amount\s+back|rs|inr|usd|"
+    r"costless|markdown|payable|concession\w*|muft|paisa|paise|rupaye)\b"
+    r"|[₹$€£%]|छूट|मुफ्त|फ्री|रिफंड|पैसे|कीमत|शुल्क|रुपये|இலவச|தள்ளுபடி|பணம்|கட்டணம்|விலை",
+    re.I,
+)
+_COD_AMOUNT = re.compile(
+    r"(?:₹|\b(?:rs\.?|inr)|\bCOD(?:\s+amount)?(?:\s+is)?\s*:?)\s*(\d+(?:\.\d{1,2})?)(?!\d|[,.]\d)",
+    re.I,
+)
+
+
 def is_safe_llm_reply(
     reply_text: str | None,
     *,
@@ -292,6 +330,7 @@ def is_safe_llm_reply(
     awb: str | None = None,
     max_chars: int = 400,
     allow_completion_claims: bool = True,
+    cod_amount: int | float | None = None,
 ) -> bool:
     """Return True only when an LLM-authored reply is concise, PII-free, and policy-safe."""
     if not isinstance(reply_text, str):
@@ -321,7 +360,12 @@ def is_safe_llm_reply(
     if parsed.line1 or parsed.pincode:
         return False
 
-    return not _has_unauthorized_promise(clean)
+    # Permit only a single statement of the actual COD amount, never a model price.
+    amounts = _COD_AMOUNT.findall(clean)
+    if amounts and (len(amounts) != 1 or cod_amount is None
+                    or float(amounts[0]) != float(cod_amount)):
+        return False
+    return not _FINANCIAL_LANGUAGE.search(_COD_AMOUNT.sub("", clean)) and not _has_unauthorized_promise(clean)
 
 
 # Only application-defined audit fields can enter the timeline. No caller-supplied

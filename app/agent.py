@@ -18,7 +18,7 @@ from app import reply_templates as templates
 from app.reply_templates import (
     enforce_no_promise_reply, generate_opener, has_banned_promise, normalize_language,
 )
-from app.privacy_policy import is_phone_input, is_safe_llm_reply, prepare_llm_payload
+from app.privacy_policy import is_delivery_location, is_phone_input, is_safe_llm_reply, prepare_llm_payload
 from app.config import settings
 from app.llm_client import GeminiLLMClient, sanitize_order_items
 from app.memory import (
@@ -225,20 +225,12 @@ _PURE_AFFIRMATIONS = frozenset(
         "yes correct",
         "yes that is correct",
         "yes thats correct",
-        "yes book it",
-        "yeah book it",
         "yes confirm",
         "yes confirm it",
         "yes do it",
         "ok do it",
         "okay do it",
-        "please book it",
-        "book it",
         "confirm it",
-        "go ahead and book",
-        "go ahead book it",
-        "haan book kar do",
-        "haan book karo",
         "theek hai kar do",
         "haan bilkul",
         "हाँ बिल्कुल",
@@ -301,6 +293,9 @@ _ACTION_AFFIRMATIONS = {
         "हाँ रद्द करें", "हाँ रद्द कर दीजिए", "ஆம் ரத்து செய்யுங்கள்",
     },
     "reattempt": {
+        "yes book it", "yeah book it", "please book it", "book it",
+        "go ahead and book", "go ahead book it", "haan book kar do", "haan book karo",
+        "okay sure go ahead and book it",
         "yes reattempt", "yes please reattempt", "yes deliver again", "yes please deliver again",
         "yes reschedule", "haan dobara bhej do", "haan phir se bhej do",
         "हाँ दोबारा भेज दीजिए", "ஆம் மீண்டும் அனுப்புங்கள்",
@@ -574,7 +569,7 @@ def _is_rto_affirmation(text: str) -> bool:
 def _is_pure_affirmation(text: str, *, pending_action_type: str | None = None) -> bool:
     if not isinstance(text, str) or not text.strip():
         return False
-    if _CORRECTION_CONJUNCTION_RE.search(text) or _PENDING_HESITATION_RE.search(text):
+    if re.search(r"[?？]", text) or _CORRECTION_CONJUNCTION_RE.search(text) or _PENDING_HESITATION_RE.search(text):
         return False
     cleaned = _normalize_confirmation_text(text)
     if cleaned in _PURE_AFFIRMATIONS:
@@ -1002,9 +997,15 @@ async def handle_customer_message(
     text: str,
     *,
     now_ist: datetime | None = None,
+    voice_version: int | None = None,
 ) -> list[str]:
     async with ConversationTurn(conversation_id) as turn:
         try:
+            # Recheck under the turn lock, after any concurrent text turn.
+            if voice_version is not None:
+                current = session.get(Conversation, conversation_id, populate_existing=True)
+                if current is None or current.version != voice_version:
+                    return []
             return await _handle_turn(
                 session, tms_client, llm_client, conversation_id, text,
                 now_ist=now_ist, turn=turn,
@@ -1088,9 +1089,9 @@ async def _handle_turn(
     # Fast-Path 2: Abuse (close_politely, no TMS write-back)
     no_promise = _is_no_promise_request(text)
     if conversation.state == "resolved":
-        # STOP has already been handled. Only a new delivery request may reopen the case.
+        # STOP has already been handled. Eval outcomes remain terminal.
         duplicate = _is_pure_affirmation(text, pending_action_type=shipment.outcome_action)
-        if duplicate and conversation.resolved_at is not None:
+        if (duplicate or conversation.channel == "eval") and conversation.resolved_at is not None:
             # The first agent reply after the verified write is the confirmation,
             # even when later acknowledgements have been exchanged.
             cached = session.query(Message.text).filter(
@@ -1102,7 +1103,9 @@ async def _handle_turn(
                 return _save_agent_reply(session, conversation, detected_lang, cached)
         if no_promise:
             return _save_agent_reply(session, conversation, detected_lang, templates.no_promise(detected_lang))
-        if duplicate or not (_is_address_update_intent_only(text) or _has_delivery_request(text, ist_now)):
+        if conversation.channel == "eval" or duplicate or not (
+            _is_address_update_intent_only(text) or _has_delivery_request(text, ist_now)
+        ):
             return _save_agent_reply(
                 session, conversation, detected_lang, templates.already_updated(detected_lang, shipment)
             )
@@ -1165,7 +1168,9 @@ async def _handle_turn(
     in_address_draft = bool(
         pending_action and pending_action.get("action") in {"address_draft", "address_update"}
     )
-    addr_intent_only = _is_address_update_intent_only(text)
+    addr_intent_only = _is_address_update_intent_only(text) or (
+        not has_addr_fields and is_delivery_location(text)
+    )
     phone_input = is_phone_input(text)
 
     # Fast-Path 3: Pending Confirmation (state == "awaiting_confirmation")
@@ -1680,6 +1685,9 @@ async def _handle_turn(
                 ist_now=ist_now,
                 live_snapshot_fetched=(live_tms_snapshot is not None),
                 raw_text=text,
+                customer_affirmed=_is_pure_affirmation(
+                    text, pending_action_type=(pending_action or {}).get("action")
+                ),
             )
             mem_up = decision.memory_updates
             tl_meta: dict[str, Any] = {
@@ -1788,6 +1796,14 @@ async def _handle_turn(
                 )
 
             if decision.outcome == "execute_confirmed" and decision.pending_action:
+                if decision.pending_action != pending_action or not _is_pure_affirmation(
+                    text, pending_action_type=decision.pending_action.get("action")
+                ):
+                    return _save_agent_reply(
+                        session, conversation, detected_lang,
+                        templates.ask_confirmation(detected_lang, pending_action)
+                        if pending_action else templates.nothing_to_confirm(detected_lang),
+                    )
                 return await _execute_confirmed_action(
                     session,
                     tms_client,

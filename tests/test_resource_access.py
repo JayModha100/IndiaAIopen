@@ -134,7 +134,11 @@ def test_encrypted_column_api_round_trip_and_real_write_header(api):
     assert response.status_code == 200 and set(response.json()) == {"messages"}
     assert calls[-1].method == "POST" and calls[-1].headers["Authorization"] == f"Bearer {EVAL}"
     with factory() as db:
-        assert db.get(Conversation, cid).eval_tms_api_key is None
+        conv = db.get(Conversation, cid)
+        assert conv.eval_tms_api_key == stored and conv.state == "resolved"
+        assert purge_expired_eval_credentials(db, cfg, datetime.now(timezone.utc) + timedelta(minutes=61)) == 1
+        db.refresh(conv)
+        assert conv.eval_tms_api_key is None
 
 
 @pytest.mark.parametrize("purge", ["direct", "sweep", "start", "message"])

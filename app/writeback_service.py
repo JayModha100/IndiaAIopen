@@ -62,7 +62,10 @@ def _project(db: Session, conversation_id: str, awb: str, action: str, payload: 
     attempt.resolved_at = attempt.updated_at = now
     conv.state = "opted_out" if action == "opt_out" else "resolved"
     conv.resolved_at = conv.updated_at = now
-    conv.eval_tms_api_key = conv.pending_action_json = None
+    conv.pending_action_json = None
+    # A resolved evaluator can still opt out under the same encrypted tenant TTL.
+    if conv.channel != "eval" or action == "opt_out":
+        conv.eval_tms_api_key = None
 
 
 class StaleTurn(Exception):

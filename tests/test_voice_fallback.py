@@ -252,6 +252,53 @@ def test_voice_start_multilingual_prompts_and_blocks_opted_out_and_resolved(
         _cleanup_app_state()
 
 
+def test_voice_pending_text_cancel_and_stale_menu(tmp_path, monkeypatch):
+    from scripts.eval_harness import offline_write_ack
+    writes = []
+
+    def handler(request):
+        writes.append(request.url.path)
+        return offline_write_ack(request)
+
+    try:
+        factory = _configure_app(tmp_path, monkeypatch, handler)
+        with factory() as db:
+            upsert_shipment_from_ndr(db, _ndr_payload(), tenant_api_key="tenant-voice-key")
+            cid = create_conversation(db, "VOICEAWB001", channel="web_chat").id
+        with TestClient(app) as client:
+            base = f"/api/chat/{cid}"
+
+            def post(path, **body):
+                resp = client.post(base + path, json=body)
+                assert resp.status_code == 200
+                return resp.json()
+
+            post("/messages", text="Cancel my order")
+            pending = post("/voice/start")
+            assert pending["stage"] == "confirm_pending"
+            assert "cancel" in pending["spoken_text"].lower()
+            main = post("/voice/input", dtmf="2")
+            assert main["menu_options"][0]["label"] == "Reschedule delivery"
+            with factory() as db:
+                assert not db.get(Conversation, cid).pending_action_json
+            post("/messages", text="Cancel my order")
+            assert post("/voice/input", dtmf="1")["stage"] == "slot_menu"
+            with factory() as db:
+                assert not db.get(Conversation, cid).pending_action_json
+            # Changing an action after the prompt must invalidate the old digit.
+            post("/messages", text="Cancel my order")
+            assert post("/voice/start")["stage"] == "confirm_pending"
+            with factory() as db:
+                conv = db.get(Conversation, cid)
+                conv.pending_action_json = '{"action":"prepaid"}'
+                db.commit()
+            replacement = post("/voice/input", dtmf="1")
+            assert "prepaid" in replacement["spoken_text"].lower()
+            assert writes == []
+    finally:
+        _cleanup_app_state()
+
+
 def test_voice_dtmf_1_3_1_books_single_reattempt_and_resolves(tmp_path, monkeypatch):
     import json
     writes = []

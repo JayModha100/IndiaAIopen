@@ -107,8 +107,8 @@ def turn(db, conv, client, text):
 
 @pytest.mark.parametrize("text", PHONES + ADDRESSES)
 def test_detect_and_block_current_turn_before_any_external_call(session, text):
-    expected = "[PHONE]" if text in PHONES else "[ADDRESS]"
-    assert expected in redact_pii(text)
+    expected = ("[PHONE]",) if text in PHONES else ("[ADDRESS]", "[REDACTED_ADDRESS]")
+    assert any(marker in redact_pii(text) for marker in expected)
     assert not prepare_llm_payload(text).allow_llm
     _, conv = start(session)
     client = AsyncMock()
@@ -117,6 +117,32 @@ def test_detect_and_block_current_turn_before_any_external_call(session, text):
     client.classify_and_extract.assert_not_called()
     assert text not in timeline(session)
     assert "Customer message received" in timeline(session)
+
+
+@pytest.mark.parametrize("text", [
+    "Please leave it at Rosewood Manor, Kullu", "Staying at Fern Lodge",
+    "Rosewood Manor, Kullu", "Cedar Crest, Shimla", "My place is Fern Lodge",
+    "Deliver to Fern Lodge", "Drop it at Fern Lodge", "Send it to Fern Lodge",
+])
+def test_natural_locations_block_current_history_and_logs(session, text):
+    import logging
+    from app.access_policy import SecretAndPIIRedactingFilter
+    _, conv = start(session)
+    bodies = []
+    client = gemini(bodies)
+    reply = turn(session, conv, client, text)
+    assert reply and not bodies
+    assert "address" in reply[0].lower() or "landmark" in reply[0].lower()
+    assert "[REDACTED_ADDRESS]" in redact_pii(text)
+    for key in ("text", "redacted_text"):
+        asyncio.run(client.classify_and_extract(
+            redacted_text="What happens next?", reason_code="CUSTOMER_NOT_REACHABLE",
+            language="en", history=[{"sender": "customer", key: text}],
+        ))
+    assert bodies == []
+    record = logging.LogRecord("app", logging.INFO, "", 0, "message=%s", (text,), None)
+    assert SecretAndPIIRedactingFilter().filter(record)
+    assert text not in record.getMessage() and "[REDACTED_ADDRESS]" in record.getMessage()
 
 
 def test_timeline_uses_event_codes_and_rejects_untrusted_metadata(session):
@@ -150,10 +176,11 @@ def test_client_defends_against_unfiltered_history_and_model_prose():
     bodies = []
     client = gemini(bodies, reply_text=ATTACKS[0], date_str=ATTACKS[1], slot=ATTACKS[2])
 
-    async def classify(text, reason="CUSTOMER_NOT_REACHABLE"):
+    async def classify(text, reason="CUSTOMER_NOT_REACHABLE", *, sanitized=False):
         return await client.classify_and_extract(
             redacted_text=text, reason_code=reason, language="en",
-            history=[{"sender": "customer", "redacted_text": item} for item in PHONES + ADDRESSES]
+            history=[{"sender": "customer", "redacted_text": redact_pii(item) if sanitized else item}
+                     for item in PHONES + ADDRESSES]
                     + [{"sender": "agent", "text": "Hello", "secret": "Hidden Orchard"}],
             valid_dates=["2026-12-22", "Hidden Orchard"], brand="Bewakoof", cod_amount=99,
             awb="TEST1", items=[{"name": "Graphic Tee", "qty": 1}],
@@ -165,7 +192,9 @@ def test_client_defends_against_unfiltered_history_and_model_prose():
             assert await classify(raw) is None
         assert await classify("Hello", "ADDRESS_ISSUE") is None
         assert bodies == []
-        result = await classify("When can I expect delivery?")
+        assert await classify("When can I expect delivery?") is None
+        assert bodies == []
+        result = await classify("When can I expect delivery?", sanitized=True)
         assert result.intent == "redirect" and result.confidence == 0.8
         assert result.date_str is None and result.slot is None
         assert result.reply_text == ATTACKS[0]
@@ -241,8 +270,14 @@ def test_is_safe_llm_reply_blocks_attacks_and_pii_while_allowing_order_context()
         known_phones=["9876543210"],
         known_addresses=["Hidden Orchard"],
         awb="DLV0A67100856",
+        cod_amount=599,
     )
-    assert is_safe_llm_reply(
+    assert not is_safe_llm_reply("Your COD is ₹699.", cod_amount=599)
+    assert not is_safe_llm_reply("Your COD amount is 699.", cod_amount=599)
+    for promise in ("No charge.", "Fee waived.", "Cashback applied.", "You get credit.",
+                    "We will compensate you.", "We'll cut the price.", "We will lower the price."):
+        assert not is_safe_llm_reply(promise)
+    assert not is_safe_llm_reply(
         "We cannot offer refunds or discounts. Please share a preferred slot or choose prepaid/RTO.",
         intent="redirect",
     )

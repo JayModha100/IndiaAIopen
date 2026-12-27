@@ -43,6 +43,7 @@ def _pick_safe_reply(
         known_phones=[shipment.customer_phone],
         known_addresses=[shipment.address_line1, shipment.address_landmark],
         awb=shipment.awb,
+        cod_amount=shipment.cod_amount if shipment.payment_mode == "COD" else None,
         allow_completion_claims=allow_completion_claims,
     ):
         return fallback_reply
@@ -72,6 +73,7 @@ def validate_reasoning_decision(
     ist_now: datetime,
     live_snapshot_fetched: bool = False,
     raw_text: str = "",
+    customer_affirmed: bool = False,
 ) -> PolicyDecision:
     """Validate LLM reasoning outputs against business, IST, safety, and confirmation rules."""
     reply_lang = detected_lang
@@ -169,6 +171,17 @@ def validate_reasoning_decision(
     # 4. Handle explicit confirmation of an ALREADY staged pending action
     pending_type = pending_action.get("action") if isinstance(pending_action, dict) else None
     hesitating = bool(raw_text and _HESITATION_NEGATION_RE.search(raw_text))
+    if (conversation.state == "awaiting_confirmation" and pending_type in {
+        "reattempt", "address_update", "prepaid", "rto"
+    } and (confirming or tool_call.startswith("execute_")) and (
+        not customer_affirmed or not raw_text or hesitating or rejecting
+        or re.search(r"[?？]|\b(?:what|can i|why|how|think|talk to someone|wait|not sure)\b", raw_text, re.I)
+    )):
+        return PolicyDecision(
+            outcome="reply", next_conv_state="awaiting_confirmation", reply_lang=reply_lang,
+            reply_text=templates.ask_confirmation(reply_lang, pending_action),
+            pending_action=pending_action,
+        )
     reattempt_matches_pending = pending_type != "reattempt" or (
         (not llm_res.date_str or llm_res.date_str == pending_action.get("date_str"))
         and (not llm_res.slot or llm_res.slot == pending_action.get("slot"))

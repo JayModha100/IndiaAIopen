@@ -7,6 +7,9 @@ from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 import httpx
+import pytest
+from app.llm_client import GeminiLLMClient
+from app import reply_templates
 
 from scripts.eval_harness import offline_write_ack
 
@@ -71,6 +74,117 @@ def _cleanup_app_state() -> None:
     ):
         if hasattr(app.state, attr):
             delattr(app.state, attr)
+
+
+@pytest.fixture
+def guarded_eval(tmp_path):
+    writes, prompts, model = [], [], {}
+
+    def tms(request):
+        assert request.headers["Authorization"] == "Bearer evaluator-only"
+        if request.method == "GET":
+            assert request.url.path == "/v1/ndr" and request.url.params["awb"] == "TEST01"
+            return httpx.Response(200, json={"data": [{
+                "awb": "TEST01", "ndr_id": "NDR01", "brand": "Test",
+                "reason_code": "CUSTOMER_NOT_REACHABLE", "attempt_no": 1,
+                "payment_mode": "COD", "cod_amount": 499,
+                "customer": {"phone": "9000000001", "preferred_language": "en"},
+                "address": {"city": "Mumbai", "pincode": "400013"},
+            }]})
+        writes.append(request.url.path.split("/")[-1])
+        return offline_write_ack(request)
+
+    def gemini(request):
+        prompts.append(json.loads(request.content))
+        data = {"intent": "clarify", "language": "en", "confidence": 0.99, **model}
+        return httpx.Response(200, json={"candidates": [
+            {"content": {"parts": [{"text": json.dumps(data)}]}}
+        ]})
+
+    application, factory, engine = _make_eval_app(tmp_path, tms)
+    application.state.llm_client = GeminiLLMClient(
+        api_key="test", model="offline", transport=httpx.MockTransport(gemini),
+        input_cost_per_1m_usd=0.25, output_cost_per_1m_usd=1.5, usd_to_inr=85,
+    )
+    try:
+        with TestClient(application) as client:
+            base = "/api/eval/conversations"
+            cid = client.post(base, json={"awb": "TEST01", "tms_api_key": "evaluator-only"}).json()["conversation_id"]
+
+            def turn(text):
+                response = client.post(f"{base}/{cid}/messages", json={"text": text})
+                assert response.status_code == 200
+                body = response.json()
+                assert set(body) == {"messages"}
+                assert all(set(msg) == {"text"} for msg in body["messages"])
+                return [msg["text"] for msg in body["messages"]]
+
+            yield turn, writes, prompts, model, factory, cid
+    finally:
+        _cleanup_app_state()
+        engine.dispose()
+
+
+@pytest.mark.parametrize("text", [
+    "What is my order?", "Can I talk to someone first?", "What will happen next?",
+    "I need time to think", "yes?", "book it",
+])
+def test_model_cannot_supply_consent(guarded_eval, text):
+    turn, writes, prompts, model, factory, cid = guarded_eval
+    model.update(intent="confirm_yes", confirming_pending=True)
+    question = turn("Cancel my order")
+    assert writes == [] and "confirm" in question[0].lower()
+    reply = turn(text)
+    assert writes == []
+    assert reply == question
+    if text != "yes?":
+        assert prompts
+    assert turn("Yes")
+    assert writes == ["rto"]
+
+
+@pytest.mark.parametrize("phrase", [
+    "We will deliver for free.", "We will send your money back.",
+    "We will reduce the price for you.", "We will refund you.",
+])
+def test_generated_promises_use_controlled_template(guarded_eval, phrase):
+    turn, writes, prompts, model, factory, cid = guarded_eval
+    model.update(reply_text=phrase)
+    reply = turn("What happens next?")
+    assert prompts and not writes
+    with factory() as db:
+        assert reply == [reply_templates.redirect("en", db.get(Shipment, "TEST01"))]
+
+
+@pytest.mark.parametrize("resolved", [False, True])
+def test_tenant_stop_after_resolution_and_fresh(guarded_eval, resolved):
+    turn, writes, _, _, factory, cid = guarded_eval
+    if resolved:
+        turn("Cancel my order")
+        turn("Yes")
+        assert writes == ["rto"]
+    confirmation = turn("STOP")
+    assert writes == (["rto"] if resolved else []) + ["opt-out"]
+    assert len(confirmation) == 1 and "opted out" in confirmation[0].lower()
+    assert turn("Hi") == turn("STOP") == []
+    assert writes.count("opt-out") == 1
+    with factory() as db:
+        conv = db.get(Conversation, cid)
+        assert conv.state == "opted_out" and conv.opted_out and conv.eval_tms_api_key is None
+
+
+def test_eval_rto_stays_terminal(guarded_eval):
+    turn, writes, _, _, factory, cid = guarded_eval
+    turn("Cancel my order")
+    confirmation = turn("Yes")
+    result = turn(f"Deliver {_next_valid_date()} evening")
+    assert turn("Yes") == confirmation
+    assert result and "please confirm" not in result[0].lower()
+    assert writes == ["rto"]
+    with factory() as db:
+        conv = db.get(Conversation, cid)
+        assert conv.state == "resolved" and not conv.pending_action_json
+        assert conv.eval_tms_api_key and "evaluator-only" not in conv.eval_tms_api_key
 
 
 def test_eval_hooks_disabled_returns_404(tmp_path: Path) -> None:

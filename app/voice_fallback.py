@@ -7,11 +7,11 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.orm import Session
 
 import app.config as config_module
-from app.agent import handle_customer_message
+from app.agent import _load_pending_action, handle_customer_message
 from app.llm_client import GeminiLLMClient
 from app.models import Conversation, Shipment
 from app.privacy_policy import is_safe_voice_prompt
-from app.reply_templates import normalize_language
+from app.reply_templates import ask_confirmation, normalize_language
 from app.state_store import (
     RESOLVED_SHIPMENT_STATUSES,
     TERMINAL_CONVERSATION_STATES,
@@ -197,7 +197,7 @@ def _confirm_hint(lang: str) -> str:
         return "पुष्टि करने के लिए 1 दबाएं, या बदलने के लिए 2 दबाएं।"
     if lang == "ta":
         return "உறுதி செய்ய 1 அழுத்தவும், அல்லது மாற்ற 2 அழுத்தவும்."
-    return "Press 1 to confirm, or press 2 to cancel."
+    return "Press 1 to confirm, or press 2 to discard this request and hear other options."
 
 
 def _main_hint(lang: str) -> str:
@@ -308,6 +308,38 @@ def _build_response(
     return payload
 
 
+def _present_pending(conv: Conversation, shipment: Shipment, lang: str, *, replies=None):
+    pending = _load_pending_action(conv)
+    if not pending or pending.get("action") not in {"rto", "prepaid", "address_update", "reattempt"}:
+        raise ValueError("Missing pending voice action")
+    # Bind to the exact persisted version, without caching any address fields.
+    action = pending["action"]
+    if action == "address_update":
+        question = {
+            "hi": "क्या आप डिलीवरी का पता बदलना चाहते हैं?",
+            "ta": "டெலிவரி முகவரி மாற்றத்தை உறுதிப்படுத்தவா?",
+            "hinglish": "Kya aap delivery address update karna chahte hain?",
+        }.get(lang, "Confirm the delivery address update?")
+    else:
+        question = ask_confirmation(lang, pending)
+    phones, addresses = _known_pii(shipment)
+    spoken = f"{question} {_confirm_hint(lang)}"
+    result = _build_response(
+        call_status="in_progress", lang=lang, spoken_text=spoken,
+        stage="confirm_pending" if replies is None else "confirming",
+        menu_options=_confirm_menu_options(lang), conv_state=conv.state,
+        awb=conv.awb, known_phones=phones, known_addresses=addresses,
+        extra={"replies": replies} if replies is not None else None,
+    )
+    if result["spoken_text"] != spoken:
+        _VOICE_SESSIONS.pop(conv.id, None)
+        raise ValueError("Cannot present voice confirmation safely")
+    _VOICE_SESSIONS[conv.id] = {
+        "stage": "confirm_pending", "action": action, "version": conv.version,
+    }
+    return result
+
+
 def start_outbound_voice_call(
     session: Session,
     conversation_id: str,
@@ -337,7 +369,7 @@ def start_outbound_voice_call(
 
     safe_brand = (shipment.brand or "Dellivery").strip() or "Dellivery"
     safe_awb = (shipment.awb or "").strip()
-    _VOICE_SESSIONS[conv.id] = {"stage": "main", "slot_date": None}
+    confirming = conv.state == "awaiting_confirmation" and bool(conv.pending_action_json)
 
     bcp47 = _bcp47_for_language(lang)
     append_timeline_event(
@@ -346,8 +378,11 @@ def start_outbound_voice_call(
         event_type="voice_call_started",
         summary="Outbound voice call started",
         conversation_id=conv.id,
-        metadata={"bcp47_lang": bcp47, "voice_stage": "main"},
+        metadata={"bcp47_lang": bcp47, "voice_stage": "confirm_pending" if confirming else "main"},
     )
+    if confirming:
+        return _present_pending(conv, shipment, lang)
+    _VOICE_SESSIONS[conv.id] = {"stage": "main_menu", "action": None}
 
     return _build_response(
         call_status="in_progress",
@@ -386,20 +421,7 @@ def _finalize_after_agent(
     reply_body = " ".join(r.strip() for r in replies if isinstance(r, str) and r.strip())
 
     if conv.state == "awaiting_confirmation":
-        _VOICE_SESSIONS[conv.id] = {"stage": "confirming", "slot_date": None}
-        spoken = f"{reply_body} {_confirm_hint(lang)}".strip()
-        return _build_response(
-            call_status="in_progress",
-            lang=lang,
-            spoken_text=spoken,
-            stage="confirming",
-            menu_options=_confirm_menu_options(lang),
-            conv_state=conv.state,
-            awb=conv.awb,
-            known_phones=known_phones,
-            known_addresses=known_addresses,
-            extra={"replies": replies},
-        )
+        return _present_pending(conv, shipment, lang, replies=replies)
 
     if conv.state in TERMINAL_CONVERSATION_STATES:
         _VOICE_SESSIONS.pop(conv.id, None)
@@ -428,7 +450,7 @@ def _finalize_after_agent(
             extra={"replies": replies},
         )
 
-    _VOICE_SESSIONS[conv.id] = {"stage": "main", "slot_date": None}
+    _VOICE_SESSIONS[conv.id] = {"stage": "main_menu", "action": None}
     spoken = f"{reply_body} {_main_hint(lang)}".strip()
     return _build_response(
         call_status="in_progress",
@@ -475,11 +497,8 @@ async def handle_voice_input(
             extra={"reason": reason_code},
         )
 
-    current_stage = (
-        "confirming"
-        if conv.state == "awaiting_confirmation"
-        else _VOICE_SESSIONS.get(conv.id, {}).get("stage", "main")
-    )
+    presented = _VOICE_SESSIONS.get(conv.id, {})
+    current_stage = presented.get("stage", "main_menu")
 
     clean_dtmf = dtmf.strip() if isinstance(dtmf, str) else ""
     clean_speech = speech_text.strip() if isinstance(speech_text, str) else ""
@@ -505,7 +524,10 @@ async def handle_voice_input(
                 session, conv, shipment, replies, fallback_lang=lang, action_label="opt_out"
             )
 
-        if current_stage == "confirming":
+        if current_stage == "confirm_pending":
+            if (conv.state != "awaiting_confirmation" or conv.version != presented["version"]
+                    or (_load_pending_action(conv) or {}).get("action") != presented["action"]):
+                return start_outbound_voice_call(session, conv.id)
             if clean_dtmf == "1":
                 replies = await handle_customer_message(
                     session,
@@ -514,11 +536,13 @@ async def handle_voice_input(
                     conv.id,
                     _localized_yes(lang),
                     now_ist=now_ist,
+                    voice_version=presented["version"],
                 )
                 return _finalize_after_agent(session, conv, shipment, replies, fallback_lang=lang)
             if clean_dtmf == "2":
                 replies = await handle_customer_message(
-                    session, tms_client, llm_client, conv.id, "No wait", now_ist=now_ist
+                    session, tms_client, llm_client, conv.id, "No wait", now_ist=now_ist,
+                    voice_version=presented["version"],
                 )
                 return _finalize_after_agent(session, conv, shipment, replies, fallback_lang=lang)
             return _build_response(
@@ -560,6 +584,14 @@ async def handle_voice_input(
         # Main menu
         known_phones, known_addresses = _known_pii(shipment)
         if clean_dtmf == "1":
+            if conv.state == "awaiting_confirmation":
+                await handle_customer_message(
+                    session, tms_client, None, conv.id, "No wait", now_ist=now_ist,
+                    voice_version=conv.version,
+                )
+                session.refresh(conv)
+                if conv.state != "awaiting_info":
+                    return start_outbound_voice_call(session, conv.id)
             slot_date = _next_full_slot_date(now_ist)
             _VOICE_SESSIONS[conv.id] = {"stage": "slot_menu", "slot_date": slot_date}
             return _build_response(
@@ -618,7 +650,7 @@ async def handle_voice_input(
         )
         return _finalize_after_agent(session, conv, shipment, replies, fallback_lang=lang)
 
-    if current_stage == "confirming":
+    if current_stage == "confirm_pending":
         return _build_response(
             call_status="in_progress",
             lang=lang,
