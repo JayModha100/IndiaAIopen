@@ -32,7 +32,7 @@ from app.access_policy import (
     authorize_ops_conversation, authorize_public_chat_conversation, ops_tenant,
     decrypt_eval_credential, EvalCredentialExpiredError, purge_expired_eval_credentials,
 )
-from app.ledger import compute_api_key_fingerprint
+from app.ledger import WritebackEntry, compute_api_key_fingerprint
 from app.privacy_policy import sanitize_timeline
 from app.llm_client import GeminiLLMClient
 from app.models import Conversation, LlmUsageEvent, Message, Shipment
@@ -54,6 +54,7 @@ from app.state_store import (
     upsert_shipment_from_ndr,
 )
 from app.tms_client import TMSClient, TMSClientError, TMSPermanentError
+from app.tms_contracts import verify_write_outcome
 from app.voice_fallback import handle_voice_input, start_outbound_voice_call
 
 logger = logging.getLogger(__name__)
@@ -254,6 +255,47 @@ def _serialize_shipment_safe(shipment: Shipment) -> dict[str, Any]:
         "status": shipment.status,
         "outcome_action": shipment.outcome_action,
     }
+
+
+def _drawer_fields(session, shipment: Shipment, tenant_fp: str) -> dict[str, Any]:
+    """Read confirmed details for this NDR without fetching TMS or exposing raw bodies."""
+    fields = {
+        "next_attempt_date": None, "next_attempt_slot": None,
+        "payment_link": None, "action_taken": shipment.outcome_action,
+    }
+    rows = (
+        session.query(WritebackEntry.intent_type, WritebackEntry.request_body_json,
+                      WritebackEntry.response_body_json)
+        .filter(
+            WritebackEntry.tenant_fingerprint == tenant_fp,
+            WritebackEntry.awb == shipment.awb,
+            WritebackEntry.ndr_id == (shipment.ndr_id or ""),
+            WritebackEntry.status == "succeeded",
+            WritebackEntry.intent_type.in_(("reattempt", "payment_mode")),
+        )
+        .order_by(WritebackEntry.updated_at.desc(), WritebackEntry.id.desc())
+    )
+    seen = set()
+    for kind, request, response in rows:
+        if kind in seen:
+            continue
+        seen.add(kind)
+        try:
+            if kind == "reattempt" and shipment.status not in {"rto_confirmed", "opted_out"}:
+                # Verified writes use the same request shape even after reconciliation.
+                attempt = json.loads(request)
+                slot = attempt.get("slot")
+                if slot in ("morning", "afternoon", "evening"):
+                    fields["next_attempt_date"] = datetime.strptime(attempt["date"], "%Y-%m-%d").date().isoformat()
+                    fields["next_attempt_slot"] = slot
+            elif kind == "payment_mode" and shipment.payment_mode in ("PREPAID", "PREPAID_PENDING"):
+                ack = json.loads(response or "{}")
+                if (ack.get("payment_mode") == "PREPAID_PENDING"
+                        and verify_write_outcome(kind, shipment.awb, {"mode": "prepaid"}, ack)):
+                    fields["payment_link"] = ack["payment_link"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue  # Incomplete historical data should never prevent opening a case.
+    return fields
 
 
 def _serialize_message(msg: Message) -> dict[str, Any]:
@@ -602,6 +644,8 @@ def get_ops_conversation_detail(
             shipment_payload = {k: shipment_payload[k] for k in (
                 "awb", "status", "outcome_action", "reason_code", "customer_phone", "payment_mode",
             )}
+        else:
+            shipment_payload.update(_drawer_fields(session, shipment, tenant_fp))
 
         def serialize_event(ev):
             metadata = json.loads(ev.metadata_json) if ev.metadata_json else None

@@ -243,7 +243,12 @@
     put("detail-awb", ship.awb);
     put("detail-meta", [ship.brand, ship.customer_name, reasons[ship.reason_code] || ship.reason_code].filter(Boolean).join(" · "));
     put("detail-phone", ship.customer_phone);
-    put("detail-cod", [ship.payment_mode, ship.cod_amount == null ? null : "₹" + ship.cod_amount].filter(Boolean).join(" ") || "—");
+    const payment = ship.payment_mode === "PREPAID" && ship.payment_link ? "PREPAID_PENDING" : ship.payment_mode;
+    put("detail-cod", payment === "COD" && ship.cod_amount != null ? "COD ₹" + ship.cod_amount : payment || "—");
+    put("detail-scheduled", ship.next_attempt_date && ship.next_attempt_slot
+      ? ship.next_attempt_date + " (" + ship.next_attempt_slot + ")" : "—");
+    const action = ship.action_taken || ship.outcome_action;
+    put("detail-outcome", action === "rto" ? "Return to origin" : label(action));
     put("detail-lang", languages[conv.language] || conv.language);
     put("detail-attempt", ship.attempt_no);
     put("detail-address", [ship.address_line1, ship.address_landmark, ship.address_city, ship.address_pincode].filter(Boolean).join(", ") || "—");
@@ -253,7 +258,7 @@
     status(el("detail-status"), ship, conv);
     const chat = conv.channel === "web_chat";
     el("open-chat-link").hidden = !chat;
-    el("open-chat-link").href = "/chat?conversation_id=" + encodeURIComponent(conv.id) + "&v=4";
+    el("open-chat-link").href = "/chat?conversation_id=" + encodeURIComponent(conv.id) + "&v=5";
     const stopped = conv.opted_out || ship.status === "opted_out";
     const closed = stopped || TERMINAL_STATES.has(conv.state) || !chat;
     const owned = conv.human_takeover;

@@ -862,6 +862,59 @@ def test_ops_detail_returns_sanitized_writebacks_without_pii_or_secrets(
         _cleanup_app_state()
 
 
+def test_drawer_uses_only_confirmed_current_ndr_fields(tmp_path, monkeypatch):
+    try:
+        sf, _ = _configure_app(tmp_path, monkeypatch, lambda _: httpx.Response(404))
+        key, awb = "tenant-ops-key", "DRAWER01"
+        with sf() as s:
+            upsert_shipment_from_ndr(s, _sample_ndr(awb), tenant_api_key=key)
+            conv = create_conversation(s, awb, channel="web_chat")
+            ship = s.get(Shipment, awb)
+            path = f"/api/ops/conversations/{conv.id}"
+
+            def schedule(day, tenant=key, ndr=ship.ndr_id, confirmed=True):
+                payload = {"date": day, "slot": "morning", "note": "private-note"}
+                entry, _ = get_or_create_intent(s, awb, "reattempt", payload, tenant, ndr)
+                if confirmed:
+                    mark_succeeded(s, entry.id, 200, {"next_attempt": payload})
+
+            schedule("2026-12-21")
+            schedule("2026-12-22")
+            schedule("2026-12-23", tenant="other-tenant")
+            schedule("2026-12-24", ndr="older-ndr")
+            schedule("2026-12-25", confirmed=False)
+            ship.outcome_action = "reattempt"
+            s.commit()
+
+        with TestClient(app) as client:
+            auth = ("ops", "super-secret-ops-pass")
+            result = client.get(path, auth=auth)
+            assert "private-note" not in result.text
+            shipment = result.json()["shipment"]
+            assert shipment["next_attempt_date"] == "2026-12-22"
+            assert shipment["next_attempt_slot"] == "morning"
+            assert shipment["action_taken"] == "reattempt"
+            assert shipment["payment_mode"] == "COD" and shipment["payment_link"] is None
+
+            link = "https://pay.example.invalid/demo"
+            with sf() as s:
+                ship = s.get(Shipment, awb)
+                ship.payment_mode, ship.outcome_action = "PREPAID", "prepaid"
+                entry, _ = get_or_create_intent(s, awb, "payment_mode", {"mode": "prepaid"}, key, ship.ndr_id)
+                mark_succeeded(s, entry.id, 200, {
+                    "awb": awb, "payment_mode": "PREPAID_PENDING", "payment_link": link,
+                    "status": "NDR", "opted_out": False, "note": "private-note",
+                })
+            result = client.get(path, auth=auth)
+            assert "private-note" not in result.text
+            shipment = result.json()["shipment"]
+            assert shipment["payment_link"] == link
+            assert shipment["payment_mode"] == "PREPAID"
+            assert shipment["action_taken"] == "prepaid"
+    finally:
+        _cleanup_app_state()
+
+
 def test_ops_system_health_auth_select1_and_secret_hygiene(tmp_path, monkeypatch) -> None:
     try:
         _configure_app(tmp_path, monkeypatch, lambda r: httpx.Response(404, json={}))
